@@ -48,7 +48,7 @@ pub enum WriteOutcome {
     Done(bool),
 }
 
-fn consume_write_reply(move job: WriteJob) -> () {
+pub fn consume_write_reply(move job: WriteJob) -> () {
     match move job {
         .CreateUser { reply, .. } => reply.release(),
         .LinkGoogle { reply, .. } => reply.release(),
@@ -77,6 +77,187 @@ fn consume_write_reply(move job: WriteJob) -> () {
     }
 }
 
+
+fn execute_write_job(path: str, job: WriteJob) -> WriteOutcome needs { Shim } {
+                    match job {
+                    .CreateUser { email, pass_hash, name, google_id, email_verified_at, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.user_create(path, email, pass_hash, name, google_id, email_verified_at, created_at, mut out)
+                        let r: Option<User> = if rc == 0 {
+                            .Some(User { id: out[0u64], email: email.clone(), pass_hash: pass_hash.clone(), name: name.clone(), role: "user".clone(), email_verified_at, created_at, google_id: google_id.clone() })
+                        } else {
+                            .None
+                        }
+                        WriteOutcome.User(r)
+                    },
+                    .LinkGoogle { user_id, google_id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.user_link_google(path, google_id, user_id, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .CreateSession { token_hash, user_id, created_at, expires_at, .. } => {
+                        let ok: bool = Shim.session_create(path, token_hash, user_id, created_at, expires_at) == 0
+                        WriteOutcome.Done(ok)
+                    },
+                    .DeleteSession { token_hash, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.session_delete(path, token_hash, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .CreateTodo { title, user_id, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.todo_create(path, title, user_id, created_at, mut out)
+                        let r: Option<Todo> = if rc == 0 {
+                            .Some(Todo { id: out[0u64], user_id, title: title.clone(), done: 0i64, created_at })
+                        } else {
+                            .None
+                        }
+                        WriteOutcome.Todo(r)
+                    },
+                    .SetTodoDone { id, user_id, done, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.todo_set_done(path, id, user_id, done, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .DeleteTodo { id, user_id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.todo_delete(path, id, user_id, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .SetTodoTitle { id, user_id, title, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.todo_set_title(path, id, user_id, title, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .DeleteOtherSessions { user_id, except_hash, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.session_delete_user(path, user_id, except_hash, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .UpdateUserName { user_id, name, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.user_update_name(path, user_id, name, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .UpdateUserPassword { user_id, pass_hash, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.user_update_password(path, user_id, pass_hash, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .CreateNote { title, body, user_id, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.note_create(path, user_id, title, body, created_at, mut out)
+                        let r: Option<Note> = if rc == 0 {
+                            .Some(Note { id: out[0u64], user_id, title: title.clone(), body: body.clone(), created_at })
+                        } else {
+                            .None
+                        }
+                        WriteOutcome.Note(r)
+                    },
+                    .UpdateNote { id, user_id, title, body, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.note_update(path, id, user_id, title, body, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .DeleteNote { id, user_id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.note_delete(path, id, user_id, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .CreateApiToken { user_id, name, hash, suffix, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.token_create(path, user_id, name, hash, suffix, created_at, mut out)
+                        let r: Option<i64> = if rc == 0 { .Some(out[0u64]) } else { .None }
+                        WriteOutcome.TokId(r)
+                    },
+                    .RevokeApiToken { id, user_id, now, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.token_revoke(path, id, user_id, now, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .TouchApiToken { id, now, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.token_touch(path, id, now, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .CreateDeviceCode { hash, user_code, client_name, client_ip, user_agent, expires_at, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.device_create(path, hash, user_code, client_name, client_ip, user_agent, expires_at, created_at, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .ApproveDeviceMint { device_id, user_id, token_name, token_hash, token_suffix, pending_key, now, created_at, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc_tok: i32 = Shim.token_create(path, user_id, token_name, token_hash, token_suffix, created_at, mut out)
+                        let out2: Vec<i64> = [0i64]
+                        let rc_appr: i32 = Shim.device_approve(path, device_id, user_id, pending_key, now, mut out2)
+                        WriteOutcome.Done(rc_tok == 0 && rc_appr == 0 && out2[0u64] > 0i64)
+                    },
+                    .DenyDevice { id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.device_deny(path, id, mut out)
+                        WriteOutcome.Done(rc == 0 && out[0u64] > 0i64)
+                    },
+                    .MarkDevicePolled { id, now, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.device_mark_polled(path, id, now, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .ConsumeDeviceKey { id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let keybuf: Vec<u8> = zero_buf(512u64)
+                        let rc: i32 = Shim.device_pending(path, id, mut out, mut keybuf)
+                        let r: Option<str> = if rc == 0 {
+                            let key: str = str_from_buf(keybuf, out[0u64].to_u64())
+                            let out2: Vec<i64> = [0i64]
+                            let rc2: i32 = Shim.device_consume_clear(path, id, mut out2)
+                            if rc2 == 0 && out2[0u64] > 0i64 { .Some(key) } else { .None }
+                        } else {
+                            .None
+                        }
+                        WriteOutcome.Key(r)
+                    },
+                    .DeleteDevice { id, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.device_delete(path, id, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                    .PurgeDevices { now, .. } => {
+                        let out: Vec<i64> = [0i64]
+                        let rc: i32 = Shim.device_purge(path, now, mut out)
+                        WriteOutcome.Done(rc == 0)
+                    },
+                }
+}
+
+fn send_write_reply(job: WriteJob, move outcome: Option<WriteOutcome>) {
+    match job {
+        .CreateUser { reply, .. } => { let r: Option<User> = match outcome.clone() { .Some(.User(v)) => v, _ => .None }; let _ = reply.try_send(r) },
+        .CreateSession { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DeleteSession { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DeleteOtherSessions { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .UpdateUserName { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .UpdateUserPassword { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .LinkGoogle { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .SetTodoDone { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .SetTodoTitle { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DeleteTodo { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .UpdateNote { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DeleteNote { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .RevokeApiToken { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .TouchApiToken { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .CreateDeviceCode { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .ApproveDeviceMint { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DenyDevice { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .MarkDevicePolled { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .DeleteDevice { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .PurgeDevices { reply, .. } => { let r: bool = match outcome.clone() { .Some(.Done(v)) => v, _ => false }; let _ = reply.try_send(r) },
+        .CreateTodo { reply, .. } => { let r: Option<Todo> = match outcome.clone() { .Some(.Todo(v)) => v, _ => .None }; let _ = reply.try_send(r) },
+        .CreateNote { reply, .. } => { let r: Option<Note> = match outcome.clone() { .Some(.Note(v)) => v, _ => .None }; let _ = reply.try_send(r) },
+        .CreateApiToken { reply, .. } => { let r: Option<i64> = match outcome.clone() { .Some(.TokId(v)) => v, _ => .None }; let _ = reply.try_send(r) },
+        .ConsumeDeviceKey { reply, .. } => { let r: Option<str> = match outcome.clone() { .Some(.Key(v)) => v, _ => .None }; let _ = reply.try_send(r) },
+    }
+}
+
 pub fn writer_actor(path: str, wjobs: std.sync.Channel<WriteJob>) -> () needs { Shim } {
     loop {
         let first: WriteJob = try { wjobs.recv()? } catch {
@@ -95,154 +276,8 @@ pub fn writer_actor(path: str, wjobs: std.sync.Channel<WriteJob>) -> () needs { 
         let results: Vec<WriteOutcome> = Vec.new_linear<WriteOutcome>()
         if Shim.begin(path) == 0 {
             for job in batch.view_of() {
-                match job {
-                    .CreateUser { email, pass_hash, name, google_id, email_verified_at, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.user_create(path, email, pass_hash, name, google_id, email_verified_at, created_at, mut out)
-                        let r: Option<User> = if rc == 0 {
-                            .Some(User { id: out[0u64], email: email.clone(), pass_hash: pass_hash.clone(), name: name.clone(), role: "user".clone(), email_verified_at, created_at, google_id: google_id.clone() })
-                        } else {
-                            .None
-                        }
-                        results.push_linear(WriteOutcome.User(r))
-                    },
-                    .LinkGoogle { user_id, google_id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.user_link_google(path, google_id, user_id, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .CreateSession { token_hash, user_id, created_at, expires_at, .. } => {
-                        let ok: bool = Shim.session_create(path, token_hash, user_id, created_at, expires_at) == 0
-                        results.push_linear(WriteOutcome.Done(ok))
-                    },
-                    .DeleteSession { token_hash, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.session_delete(path, token_hash, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .CreateTodo { title, user_id, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.todo_create(path, title, user_id, created_at, mut out)
-                        let r: Option<Todo> = if rc == 0 {
-                            .Some(Todo { id: out[0u64], user_id, title: title.clone(), done: 0i64, created_at })
-                        } else {
-                            .None
-                        }
-                        results.push_linear(WriteOutcome.Todo(r))
-                    },
-                    .SetTodoDone { id, user_id, done, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.todo_set_done(path, id, user_id, done, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .DeleteTodo { id, user_id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.todo_delete(path, id, user_id, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .SetTodoTitle { id, user_id, title, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.todo_set_title(path, id, user_id, title, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .DeleteOtherSessions { user_id, except_hash, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.session_delete_user(path, user_id, except_hash, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .UpdateUserName { user_id, name, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.user_update_name(path, user_id, name, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .UpdateUserPassword { user_id, pass_hash, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.user_update_password(path, user_id, pass_hash, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .CreateNote { title, body, user_id, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.note_create(path, user_id, title, body, created_at, mut out)
-                        let r: Option<Note> = if rc == 0 {
-                            .Some(Note { id: out[0u64], user_id, title: title.clone(), body: body.clone(), created_at })
-                        } else {
-                            .None
-                        }
-                        results.push_linear(WriteOutcome.Note(r))
-                    },
-                    .UpdateNote { id, user_id, title, body, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.note_update(path, id, user_id, title, body, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .DeleteNote { id, user_id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.note_delete(path, id, user_id, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .CreateApiToken { user_id, name, hash, suffix, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.token_create(path, user_id, name, hash, suffix, created_at, mut out)
-                        let r: Option<i64> = if rc == 0 { .Some(out[0u64]) } else { .None }
-                        results.push_linear(WriteOutcome.TokId(r))
-                    },
-                    .RevokeApiToken { id, user_id, now, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.token_revoke(path, id, user_id, now, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .TouchApiToken { id, now, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.token_touch(path, id, now, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .CreateDeviceCode { hash, user_code, client_name, client_ip, user_agent, expires_at, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.device_create(path, hash, user_code, client_name, client_ip, user_agent, expires_at, created_at, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .ApproveDeviceMint { device_id, user_id, token_name, token_hash, token_suffix, pending_key, now, created_at, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc_tok: i32 = Shim.token_create(path, user_id, token_name, token_hash, token_suffix, created_at, mut out)
-                        let out2: Vec<i64> = [0i64]
-                        let rc_appr: i32 = Shim.device_approve(path, device_id, user_id, pending_key, now, mut out2)
-                        results.push_linear(WriteOutcome.Done(rc_tok == 0 && rc_appr == 0 && out2[0u64] > 0i64))
-                    },
-                    .DenyDevice { id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.device_deny(path, id, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0 && out[0u64] > 0i64))
-                    },
-                    .MarkDevicePolled { id, now, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.device_mark_polled(path, id, now, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .ConsumeDeviceKey { id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let keybuf: Vec<u8> = zero_buf(512u64)
-                        let rc: i32 = Shim.device_pending(path, id, mut out, mut keybuf)
-                        let r: Option<str> = if rc == 0 {
-                            let key: str = str_from_buf(keybuf, out[0u64].to_u64())
-                            let out2: Vec<i64> = [0i64]
-                            let rc2: i32 = Shim.device_consume_clear(path, id, mut out2)
-                            if rc2 == 0 && out2[0u64] > 0i64 { .Some(key) } else { .None }
-                        } else {
-                            .None
-                        }
-                        results.push_linear(WriteOutcome.Key(r))
-                    },
-                    .DeleteDevice { id, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.device_delete(path, id, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                    .PurgeDevices { now, .. } => {
-                        let out: Vec<i64> = [0i64]
-                        let rc: i32 = Shim.device_purge(path, now, mut out)
-                        results.push_linear(WriteOutcome.Done(rc == 0))
-                    },
-                }
+                let outcome: WriteOutcome = execute_write_job(path, job)
+                results.push_linear(outcome)
             }
             if Shim.commit(path) == 0 {
                 committed = true
@@ -252,130 +287,9 @@ pub fn writer_actor(path: str, wjobs: std.sync.Channel<WriteJob>) -> () needs { 
         }
         let idx0: u64 = 0u64
         for job in batch.view_of() {
-            match job {
-                .CreateUser { reply, .. } => {
-                    let r: Option<User> = if committed && idx0 < results.len() {
-                        match results[idx0].clone() {
-                            .User(v) => v,
-                            _ => .None,
-                        }
-                    } else { .None }
-                    let _ = reply.try_send(r)
-                },
-                .CreateSession { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .LinkGoogle { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .DeleteSession { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .CreateTodo { reply, .. } => {
-                    let r: Option<Todo> = if committed && idx0 < results.len() {
-                        match results[idx0].clone() {
-                            .Todo(v) => v,
-                            _ => .None,
-                        }
-                    } else { .None }
-                    let _ = reply.try_send(r)
-                },
-                .SetTodoDone { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .DeleteTodo { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .SetTodoTitle { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .DeleteOtherSessions { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .UpdateUserName { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .UpdateUserPassword { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .CreateNote { reply, .. } => {
-                    let r: Option<Note> = if committed && idx0 < results.len() {
-                        match results[idx0].clone() {
-                            .Note(v) => v,
-                            _ => .None,
-                        }
-                    } else { .None }
-                    let _ = reply.try_send(r)
-                },
-                .UpdateNote { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .DeleteNote { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .CreateApiToken { reply, .. } => {
-                    let r: Option<i64> = if committed && idx0 < results.len() {
-                        match results[idx0].clone() {
-                            .TokId(v) => v,
-                            _ => .None,
-                        }
-                    } else { .None }
-                    let _ = reply.try_send(r)
-                },
-                .RevokeApiToken { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .TouchApiToken { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .CreateDeviceCode { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .ApproveDeviceMint { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .DenyDevice { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .MarkDevicePolled { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .ConsumeDeviceKey { reply, .. } => {
-                    let r: Option<str> = if committed && idx0 < results.len() {
-                        match results[idx0].clone() {
-                            .Key(v) => v,
-                            _ => .None,
-                        }
-                    } else { .None }
-                    let _ = reply.try_send(r)
-                },
-                .DeleteDevice { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-                .PurgeDevices { reply, .. } => {
-                    let r: bool = committed && idx0 < results.len() && match results[idx0].clone() { .Done(v) => v, _ => false }
-                    let _ = reply.try_send(r)
-                },
-            }
-            idx0 += 1u64
+            let outcome: Option<WriteOutcome> = if committed && idx0 < results.len() { .Some(results[idx0].clone()) } else { Option.None }
+            send_write_reply(job, outcome)
+            idx0 = idx0 + 1u64
         }
         for job in move batch {
             consume_write_reply(job)

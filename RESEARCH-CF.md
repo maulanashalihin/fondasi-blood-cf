@@ -163,3 +163,15 @@ Status vs goal: (1) probe deployed and answering — done;
   native binary). FondasiAppTest and Shim.Bsql are now pub.
   Verified: workspace `blood check` ok, dev.sh test 74/74,
   dev.sh build (fondasi_blood.main) still ok.
+- 2026-12-28 cf-entry debug: fondasi_handle (fork writer_actor +
+  join) LOOPS forever on wasm32 under Bun/JSC — isolated with
+  staged debug exports: import+init_db+query ok (20ms),
+  http.call dispatch without fork ok, but fork+channel send/recv
+  and fork+close+join loop even in a minimal probe (PoolTasks,
+  Tasks.Deterministic, all{}, and JSPI promising all loop the
+  same). Blood wasm tasks do not schedule forked channel workers
+  from a plain @export in this toolchain. Fix direction:
+  synchronous write transport for CF (no fork), native keeps
+  channel+actor. Step 1 (no behavior change): extracted
+  execute_write_job + send_write_reply from writer_actor;
+  blood test still 74/74.
