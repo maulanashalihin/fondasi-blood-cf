@@ -1,5 +1,9 @@
 # fondasi-blood-cf
 
+[![CI](https://github.com/maulanashalihin/fondasi-blood-cf/actions/workflows/ci.yml/badge.svg)](https://github.com/maulanashalihin/fondasi-blood-cf/actions)
+[![Blood](https://img.shields.io/badge/blood-0.0.25%2B-red)](https://blood-lang.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Fullstack app (auth + todos/notes + JSON API) written in
 [Blood](https://blood-lang.org), compiled to WebAssembly and
 deployed on **Cloudflare Workers + Durable Objects**.
