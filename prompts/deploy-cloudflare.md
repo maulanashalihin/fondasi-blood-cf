@@ -18,10 +18,11 @@ Placeholders:
   origin; set as a wrangler var/secret only for a canonical
   custom domain.
 
-Prerequisites: Blood v0.0.25+ (`fondasi setup --blood` or the
-official installer), Clang 16+ / Xcode CLT with `wasm-ld`, bun,
-and wrangler logged in (`wrangler login`) with Workers + Durable
-Objects write access on the target account.
+Prerequisites: Blood v0.0.25+ (via the installer /
+`fondasi setup --blood`), Clang + `wasm-ld` (macOS: Xcode CLT +
+`brew install lld`; Linux: clang + lld), Bun, and wrangler
+logged in (`wrangler login`) with Workers + Durable Objects
+write access on the target account.
 
 ## Steps
 
@@ -29,10 +30,10 @@ Objects write access on the target account.
 
    ```sh
    ./scripts/dev.sh check
-   ./scripts/dev.sh test        # 74 tests, must be green
+   ./scripts/dev.sh test        # 75 tests, must be green
    ./scripts/dev.sh coverage    # reachability gate (see AGENTS.md)
    ./tools/fondasi-cf/cf/build.sh
-   ls -lh tools/fondasi-cf/cf/src/app.wasm   # ~6MB raw / ~2.2MB gzip
+   ls -lh tools/fondasi-cf/cf/src/app.wasm   # ~1.2MB raw / ~435KB gzip
    bun tools/fondasi-cf/cf/local-test.mjs    # must print LOCALTEST PASS
    ```
 
@@ -79,11 +80,11 @@ Objects write access on the target account.
 
 ## Notes
 
-- **Data lives in the DO image**, not in any file you can copy.
-  There is no `.backup` step on CF; migrations run automatically
-  on the first request after a deploy (`init_db` in the entry).
-  Test schema changes locally first (the harness runs them on a
-  fresh image).
+- **Data lives in DO SQLite storage** (`ctx.storage.sql`), not
+  in any file you can copy. There is no `.backup` step on CF;
+  migrations run automatically on the first request after a
+  deploy (`init_db_do` in the entry). Test schema changes
+  locally first (the harness runs them on a fresh database).
 - **Rollback** is `wrangler rollback` (previous version). Code
   rollback does not touch DO storage; rolling back over a newer
   schema can fail reads, so prefer a forward fix after writes land.

@@ -12,7 +12,7 @@ checkable; stop and report at the first red check.
 
    ```sh
    ./scripts/dev.sh check
-   ./scripts/dev.sh test        # 74 tests, must be green
+   ./scripts/dev.sh test        # 75 tests, must be green
    ./scripts/dev.sh coverage    # reachability gate (see AGENTS.md)
    ./tools/fondasi-cf/cf/build.sh
    bun tools/fondasi-cf/cf/local-test.mjs    # must print LOCALTEST PASS
@@ -21,9 +21,9 @@ checkable; stop and report at the first red check.
 2. **Did the schema change?** `git diff <last-deployed>..HEAD -- src/db/migrations.blood`
    (or look for new `MIGRATION_` constants). If yes: migrations run
    automatically on the first request after deploy (the entry calls
-   `init_db` per request) — there is no file backup to take on CF,
+   `init_db_do` per request) — there is no file backup to take on CF,
    so make sure the local harness above exercised the new migration
-   on a fresh image before deploying.
+   on a fresh database before deploying.
 
 3. **Deploy**:
 
@@ -32,7 +32,7 @@ checkable; stop and report at the first red check.
    CLOUDFLARE_ACCOUNT_ID=<your-account-id> wrangler deploy
    ```
 
-   Note the printed `Current Version ID`. DO storage (the DB image)
+   Note the printed `Current Version ID`. DO SQLite storage
    is untouched by deploys — user data carries over.
 
 4. **Verify live**:
