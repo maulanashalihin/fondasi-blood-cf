@@ -1,0 +1,1339 @@
+/// `Shim` implementation over the pure-Blood bsqlite engine
+/// (pkg/bsqlite), replacing the former vendored-C shim. One
+/// implementation serves both builds:
+/// - native (`Shim.Bsql(false)`): file databases via std.sys.Fs,
+///   path-switching exactly like the C shim (tests rely on it);
+/// - Cloudflare (`Shim.Bsql(true)`): the DB lives in a MemFs file
+///   seeded from the Durable Object's stored image; the JS host
+///   imports that image before the request (`import_image`) and
+///   exports it back after (`export_image`).
+/// State: the layer is non-linear (Shared<Mutex<DbSlot>>); the
+/// linear bsqlite.Database lives in a std.hot shared box addressed
+/// by a raw u64 in the slot, taken out and put back per op so a
+/// transaction (begin/commit across ops) stays on one connection.
+namespace fondasi_blood
+
+const SHIM_DB_KEY: std.hot.BoxKey<bsqlite.Database> = std.hot.box_key<bsqlite.Database>()
+
+struct DbSlot {
+    path: str,
+    raw: u64,
+    image: Vec<u8>,
+    image_mode: bool,
+}
+
+fn slot_new(image_mode: bool) -> std.sync.Shared<std.sync.Mutex<DbSlot>> {
+    std.sync.Shared.new_mutex<DbSlot>(DbSlot { path: "".clone(), raw: 0u64, image: Vec.new(), image_mode })
+}
+
+fn bytes_str(b: [u8]) -> str {
+    std.bytes.to_str(b) ?? "".clone()
+}
+
+fn text_val(b: [u8]) -> bsqlite.OwnedVal {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        v.push(b[i])
+        i = i + 1u64
+    }
+    bsqlite.OwnedVal.Text(v)
+}
+
+fn open_db_file(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    match (try bsqlite.Database.open_rw(path)) {
+        .Ok(db) => {
+            let pragmas_ok: i64 = try {
+                let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16384")?
+                0i64
+            } catch {
+                _ => -1i64,
+            }
+            let _ = pragmas_ok
+            .Some(db)
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Take the slot's Database out of its box, reopening when the path
+/// changed (or, in image mode, seeding the MemFs file from the
+/// stored image first). None when the open failed (raw stays 0).
+fn slot_take_db(mut slot: DbSlot, want: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    if slot.raw != 0u64 {
+        let db: bsqlite.Database = std.hot.box_take(slot.raw)
+        slot.raw = 0u64
+        if slot.path == want {
+            return .Some(db)
+        }
+        bsqlite.Database.close(move db)
+    }
+    if slot.image_mode {
+        match (try std.sys.Fs.write("/cfdb.sqlite", slot.image.clone())) {
+            .Ok(_) => (),
+            .Err(_) => return Option.None,
+        }
+        return open_db_file("/cfdb.sqlite".clone())
+    }
+    if want == ":memory:" {
+        return match (try bsqlite.Database.open_memory_rw()) {
+            .Ok(d) => .Some(d),
+            .Err(_) => Option.None,
+        }
+    }
+    open_db_file(want.clone())
+}
+
+/// Put the Database back (same box slot when one was taken).
+fn slot_put_db(mut slot: DbSlot, want: str, move db: bsqlite.Database) needs { std.sys.Fs } {
+    if slot.raw == 0u64 {
+        slot.raw = match std.hot.try_box_new_shared_with_key(move db, SHIM_DB_KEY) {
+            .Ok(raw) => raw,
+            .Err(db) => {
+                bsqlite.Database.close(move db)
+                0u64
+            },
+        }
+    } else {
+        std.hot.box_put(slot.raw, move db)
+    }
+    slot.path = want.clone()
+}
+
+/// exec_params -> changes count, -1 on any bsqlite error.
+fn exec_changes(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } {
+    try { db.exec_params(sql, params)? } catch { _ => -1i64 }
+}
+
+fn query_rows(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    try { .Some(db.query_params(sql, params)?) } catch { _ => Option.None }
+}
+
+fn cell_int(vals: [bsqlite.OwnedVal], idx: u64) -> i64 {
+    if vals[idx] is .Int(n) {
+        return n
+    }
+    0i64
+}
+
+fn cell_text_len(vals: [bsqlite.OwnedVal], idx: u64) -> u64 {
+    if vals[idx] is .Text(s) {
+        return s.len()
+    }
+    0u64
+}
+
+/// Copy a text cell into buf at offset; returns the FULL cell
+/// length (C copy_text semantics: written bytes may truncate).
+fn copy_cell_at(mut buf: [u8], at: u64, vals: [bsqlite.OwnedVal], idx: u64) -> u64 {
+    if vals[idx] is .Text(s) {
+        let full: u64 = s.len()
+        let room: u64 = if buf.len() > at { buf.len() - at } else { 0u64 }
+        let n: u64 = if full < room { full } else { room }
+        let i: u64 = 0u64
+        while i < n {
+            buf[at + i] = s[i]
+            i = i + 1u64
+        }
+        return full
+    }
+    0u64
+}
+
+fn copy_cell(mut buf: [u8], vals: [bsqlite.OwnedVal], idx: u64) -> u64 {
+    copy_cell_at(mut buf, 0u64, vals, idx)
+}
+
+/// SELECT id, email, pass_hash, name, role, email_verified_at,
+/// created_at, google_id row -> out [id, created_at, email_len,
+/// pass_len, name_len, role_len, verified_at, google_len].
+fn fill_user(mut out: [i64], vals: [bsqlite.OwnedVal], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) {
+    out[0u64] = cell_int(vals, 0u64)
+    out[1u64] = cell_int(vals, 6u64)
+    out[2u64] = copy_cell(mut emailbuf, vals, 1u64).to_i64()
+    out[3u64] = copy_cell(mut passbuf, vals, 2u64).to_i64()
+    out[4u64] = copy_cell(mut namebuf, vals, 3u64).to_i64()
+    out[5u64] = copy_cell(mut rolebuf, vals, 4u64).to_i64()
+    out[6u64] = cell_int(vals, 5u64)
+    out[7u64] = copy_cell(mut googlebuf, vals, 7u64).to_i64()
+}
+
+layer Shim.Bsql(image_mode: bool): Shim needs { std.sys.Fs } {
+    let cell: std.sync.Shared<std.sync.Mutex<DbSlot>> = slot_new(image_mode)
+
+    fn ensure(path: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    slot_put_db(mut slot, want, move db)
+                    0
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn exec(path: [u8], sql: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = try {
+                        let _ = db.exec(bytes_str(sql))?
+                        0
+                    } catch {
+                        _ => -1,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn query_int(path: [u8], sql: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, bytes_str(sql), []) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                out[0u64] = cell_int(rows.rows[0u64].vals.view_of(), 0u64)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn query_text(path: [u8], sql: [u8], mut buf: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let buf: [u8] = buf
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, bytes_str(sql), []) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                out[0u64] = copy_cell(mut buf, rows.rows[0u64].vals.view_of(), 0u64).to_i64()
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_by_email(path: [u8], email: [u8], mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let emailbuf: [u8] = emailbuf
+            let passbuf: [u8] = passbuf
+            let namebuf: [u8] = namebuf
+            let rolebuf: [u8] = rolebuf
+            let googlebuf: [u8] = googlebuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, email, pass_hash, name, role, email_verified_at, created_at, google_id FROM users WHERE email = ?1", [text_val(email)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                fill_user(mut out, rows.rows[0u64].vals.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_by_google_id(path: [u8], gid: [u8], mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let emailbuf: [u8] = emailbuf
+            let passbuf: [u8] = passbuf
+            let namebuf: [u8] = namebuf
+            let rolebuf: [u8] = rolebuf
+            let googlebuf: [u8] = googlebuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, email, pass_hash, name, role, email_verified_at, created_at, google_id FROM users WHERE google_id = ?1 AND google_id <> ''", [text_val(gid)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                fill_user(mut out, rows.rows[0u64].vals.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_create(path: [u8], email: [u8], pass: [u8], name: [u8], google: [u8], email_verified_at: i64, created_at: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO users(email, pass_hash, name, created_at, google_id, email_verified_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", [text_val(email), text_val(pass), text_val(name), bsqlite.OwnedVal.Int(created_at), text_val(google), bsqlite.OwnedVal.Int(email_verified_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = db.last_insert_rowid(); 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_link_google(path: [u8], gid: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE users SET google_id = ?1 WHERE id = ?2 AND google_id = ''", [text_val(gid), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_update_name(path: [u8], user_id: i64, name: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE users SET name = ?1 WHERE id = ?2", [text_val(name), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_update_password(path: [u8], user_id: i64, pass: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE users SET pass_hash = ?1 WHERE id = ?2", [text_val(pass), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn user_count_all(path: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT COUNT(*) FROM users", []) {
+                        .Some(rows) => {
+                            out[0u64] = cell_int(rows.rows[0u64].vals.view_of(), 0u64)
+                            0
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn users_recent_flat(path: [u8], limit: i64, mut vals: [i64], mut emails: [u8], mut roles: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let vals: [i64] = vals
+            let emails: [u8] = emails
+            let roles: [u8] = roles
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, email, role, email_verified_at, created_at FROM users ORDER BY id DESC LIMIT ?1", [bsqlite.OwnedVal.Int(limit)]) {
+                        .None => -3,
+                        .Some(rows) => {
+                            let nrows: u64 = 0u64
+                            let eused: u64 = 0u64
+                            let eneed: u64 = 0u64
+                            let rused: u64 = 0u64
+                            let rneed: u64 = 0u64
+                            let truncated: i64 = 0i64
+                            let i: u64 = 0u64
+                            while i < rows.rows.len() {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[i].vals.view_of()
+                                let en: u64 = cell_text_len(rv, 1u64)
+                                let rn: u64 = cell_text_len(rv, 2u64)
+                                eneed = eneed + en
+                                rneed = rneed + rn
+                                if nrows + 1u64 > vals.len() / 5u64 || eused + en > emails.len() || rused + rn > roles.len() {
+                                    truncated = 1i64
+                                } else {
+                                    vals[nrows * 5u64] = cell_int(rv, 0u64)
+                                    vals[nrows * 5u64 + 1u64] = cell_int(rv, 3u64)
+                                    vals[nrows * 5u64 + 2u64] = cell_int(rv, 4u64)
+                                    vals[nrows * 5u64 + 3u64] = en.to_i64()
+                                    vals[nrows * 5u64 + 4u64] = rn.to_i64()
+                                    copy_cell_at(mut emails, eused, rv, 1u64)
+                                    eused = eused + en
+                                    copy_cell_at(mut roles, rused, rv, 2u64)
+                                    rused = rused + rn
+                                    nrows = nrows + 1u64
+                                }
+                                i = i + 1u64
+                            }
+                            out[0u64] = nrows.to_i64()
+                            out[1u64] = eused.to_i64()
+                            out[2u64] = eneed.to_i64()
+                            out[3u64] = rused.to_i64()
+                            out[4u64] = rneed.to_i64()
+                            out[5u64] = truncated
+                            nrows.to_i32()
+                        },
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn session_create(path: [u8], hash: [u8], user_id: i64, created_at: i64, expires_at: i64) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?1, ?2, ?3, ?4)", [text_val(hash), bsqlite.OwnedVal.Int(user_id), bsqlite.OwnedVal.Int(created_at), bsqlite.OwnedVal.Int(expires_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn session_resolve(path: [u8], hash: [u8], now_ms: i64, mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let emailbuf: [u8] = emailbuf
+            let passbuf: [u8] = passbuf
+            let namebuf: [u8] = namebuf
+            let rolebuf: [u8] = rolebuf
+            let googlebuf: [u8] = googlebuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT u.id, u.email, u.pass_hash, u.name, u.role, u.email_verified_at, u.created_at, u.google_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1 AND s.expires_at > ?2", [text_val(hash), bsqlite.OwnedVal.Int(now_ms)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                fill_user(mut out, rows.rows[0u64].vals.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn session_delete(path: [u8], hash: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM sessions WHERE token_hash = ?1", [text_val(hash)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn session_delete_user(path: [u8], user_id: i64, except_hash: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", [bsqlite.OwnedVal.Int(user_id), text_val(except_hash)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_count(path: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT COUNT(*) FROM todos WHERE user_id = ?1", [bsqlite.OwnedVal.Int(user_id)]) {
+                        .Some(rows) => {
+                            out[0u64] = cell_int(rows.rows[0u64].vals.view_of(), 0u64)
+                            0
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_count_state(path: [u8], user_id: i64, done: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT COUNT(*) FROM todos WHERE user_id = ?1 AND done = ?2", [bsqlite.OwnedVal.Int(user_id), bsqlite.OwnedVal.Int(done)]) {
+                        .Some(rows) => {
+                            out[0u64] = cell_int(rows.rows[0u64].vals.view_of(), 0u64)
+                            0
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_list_flat(path: [u8], user_id: i64, limit: i64, offset: i64, mut vals: [i64], mut names: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let vals: [i64] = vals
+            let names: [u8] = names
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, title, done, created_at FROM todos WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3", [bsqlite.OwnedVal.Int(user_id), bsqlite.OwnedVal.Int(limit), bsqlite.OwnedVal.Int(offset)]) {
+                        .None => -3,
+                        .Some(rows) => {
+                            let nrows: u64 = 0u64
+                            let used: u64 = 0u64
+                            let needed: u64 = 0u64
+                            let truncated: i64 = 0i64
+                            let i: u64 = 0u64
+                            while i < rows.rows.len() {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[i].vals.view_of()
+                                let tl: u64 = cell_text_len(rv, 1u64)
+                                needed = needed + tl
+                                if nrows + 1u64 > vals.len() / 4u64 || used + tl > names.len() {
+                                    truncated = 1i64
+                                } else {
+                                    vals[nrows * 4u64] = cell_int(rv, 0u64)
+                                    vals[nrows * 4u64 + 1u64] = cell_int(rv, 2u64)
+                                    vals[nrows * 4u64 + 2u64] = cell_int(rv, 3u64)
+                                    vals[nrows * 4u64 + 3u64] = tl.to_i64()
+                                    copy_cell_at(mut names, used, rv, 1u64)
+                                    used = used + tl
+                                    nrows = nrows + 1u64
+                                }
+                                i = i + 1u64
+                            }
+                            out[0u64] = nrows.to_i64()
+                            out[1u64] = used.to_i64()
+                            out[2u64] = needed.to_i64()
+                            out[3u64] = truncated
+                            nrows.to_i32()
+                        },
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_find(path: [u8], id: i64, user_id: i64, mut out: [i64], mut titlebuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let titlebuf: [u8] = titlebuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, title, done, created_at FROM todos WHERE id = ?1 AND user_id = ?2", [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[0u64].vals.view_of()
+                                out[0u64] = cell_int(rv, 0u64)
+                                out[1u64] = cell_int(rv, 2u64)
+                                out[2u64] = cell_int(rv, 3u64)
+                                out[3u64] = copy_cell(mut titlebuf, rv, 1u64).to_i64()
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_create(path: [u8], title: [u8], user_id: i64, created_at: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO todos(user_id, title, created_at) VALUES(?1, ?2, ?3)", [bsqlite.OwnedVal.Int(user_id), text_val(title), bsqlite.OwnedVal.Int(created_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = db.last_insert_rowid(); 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_set_done(path: [u8], id: i64, user_id: i64, done: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE todos SET done = ?1 WHERE id = ?2 AND user_id = ?3", [bsqlite.OwnedVal.Int(done), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_set_title(path: [u8], id: i64, user_id: i64, title: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE todos SET title = ?1 WHERE id = ?2 AND user_id = ?3", [text_val(title), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn todo_delete(path: [u8], id: i64, user_id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM todos WHERE id = ?1 AND user_id = ?2", [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_create(path: [u8], user_id: i64, title: [u8], body: [u8], created_at: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO notes(user_id, title, body, created_at) VALUES(?1, ?2, ?3, ?4)", [bsqlite.OwnedVal.Int(user_id), text_val(title), text_val(body), bsqlite.OwnedVal.Int(created_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = db.last_insert_rowid(); 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_find(path: [u8], id: i64, user_id: i64, mut out: [i64], mut titlebuf: [u8], mut bodybuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let titlebuf: [u8] = titlebuf
+            let bodybuf: [u8] = bodybuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, title, body, created_at FROM notes WHERE id = ?1 AND user_id = ?2", [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[0u64].vals.view_of()
+                                out[0u64] = cell_int(rv, 0u64)
+                                out[1u64] = cell_int(rv, 3u64)
+                                out[2u64] = copy_cell(mut titlebuf, rv, 1u64).to_i64()
+                                out[3u64] = copy_cell(mut bodybuf, rv, 2u64).to_i64()
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_list_flat(path: [u8], user_id: i64, limit: i64, offset: i64, mut vals: [i64], mut titles: [u8], mut bodies: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let vals: [i64] = vals
+            let titles: [u8] = titles
+            let bodies: [u8] = bodies
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, title, body, created_at FROM notes WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3", [bsqlite.OwnedVal.Int(user_id), bsqlite.OwnedVal.Int(limit), bsqlite.OwnedVal.Int(offset)]) {
+                        .None => -3,
+                        .Some(rows) => {
+                            let nrows: u64 = 0u64
+                            let tused: u64 = 0u64
+                            let tneed: u64 = 0u64
+                            let bused: u64 = 0u64
+                            let bneed: u64 = 0u64
+                            let truncated: i64 = 0i64
+                            let i: u64 = 0u64
+                            while i < rows.rows.len() {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[i].vals.view_of()
+                                let tn: u64 = cell_text_len(rv, 1u64)
+                                let bn: u64 = cell_text_len(rv, 2u64)
+                                tneed = tneed + tn
+                                bneed = bneed + bn
+                                if nrows + 1u64 > vals.len() / 4u64 || tused + tn > titles.len() || bused + bn > bodies.len() {
+                                    truncated = 1i64
+                                } else {
+                                    vals[nrows * 4u64] = cell_int(rv, 0u64)
+                                    vals[nrows * 4u64 + 1u64] = cell_int(rv, 3u64)
+                                    vals[nrows * 4u64 + 2u64] = tn.to_i64()
+                                    vals[nrows * 4u64 + 3u64] = bn.to_i64()
+                                    copy_cell_at(mut titles, tused, rv, 1u64)
+                                    tused = tused + tn
+                                    copy_cell_at(mut bodies, bused, rv, 2u64)
+                                    bused = bused + bn
+                                    nrows = nrows + 1u64
+                                }
+                                i = i + 1u64
+                            }
+                            out[0u64] = nrows.to_i64()
+                            out[1u64] = tused.to_i64()
+                            out[2u64] = tneed.to_i64()
+                            out[3u64] = bused.to_i64()
+                            out[4u64] = bneed.to_i64()
+                            out[5u64] = truncated
+                            nrows.to_i32()
+                        },
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_count(path: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT COUNT(*) FROM notes WHERE user_id = ?1", [bsqlite.OwnedVal.Int(user_id)]) {
+                        .Some(rows) => {
+                            out[0u64] = cell_int(rows.rows[0u64].vals.view_of(), 0u64)
+                            0
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_update(path: [u8], id: i64, user_id: i64, title: [u8], body: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE notes SET title = ?1, body = ?2 WHERE id = ?3 AND user_id = ?4", [text_val(title), text_val(body), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn note_delete(path: [u8], id: i64, user_id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM notes WHERE id = ?1 AND user_id = ?2", [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn token_create(path: [u8], user_id: i64, name: [u8], hash: [u8], suffix: [u8], created_at: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO api_tokens(user_id, name, token_hash, key_suffix, created_at) VALUES(?1, ?2, ?3, ?4, ?5)", [bsqlite.OwnedVal.Int(user_id), text_val(name), text_val(hash), text_val(suffix), bsqlite.OwnedVal.Int(created_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = db.last_insert_rowid(); 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn token_by_hash(path: [u8], hash: [u8], mut out: [i64], mut namebuf: [u8], mut suffixbuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let namebuf: [u8] = namebuf
+            let suffixbuf: [u8] = suffixbuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, user_id, name, key_suffix, created_at, last_used_at FROM api_tokens WHERE token_hash = ?1 AND revoked_at = 0", [text_val(hash)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[0u64].vals.view_of()
+                                out[0u64] = cell_int(rv, 0u64)
+                                out[1u64] = cell_int(rv, 1u64)
+                                out[2u64] = cell_int(rv, 5u64)
+                                out[3u64] = cell_int(rv, 4u64)
+                                out[4u64] = copy_cell(mut namebuf, rv, 2u64).to_i64()
+                                out[5u64] = copy_cell(mut suffixbuf, rv, 3u64).to_i64()
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn token_list_flat(path: [u8], user_id: i64, mut vals: [i64], mut names: [u8], mut suffixes: [u8], mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let vals: [i64] = vals
+            let names: [u8] = names
+            let suffixes: [u8] = suffixes
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, name, key_suffix, created_at, last_used_at FROM api_tokens WHERE user_id = ?1 AND revoked_at = 0 ORDER BY id DESC", [bsqlite.OwnedVal.Int(user_id)]) {
+                        .None => -3,
+                        .Some(rows) => {
+                            let nrows: u64 = 0u64
+                            let nused: u64 = 0u64
+                            let nneed: u64 = 0u64
+                            let sused: u64 = 0u64
+                            let sneed: u64 = 0u64
+                            let truncated: i64 = 0i64
+                            let i: u64 = 0u64
+                            while i < rows.rows.len() {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[i].vals.view_of()
+                                let nn: u64 = cell_text_len(rv, 1u64)
+                                let sn: u64 = cell_text_len(rv, 2u64)
+                                nneed = nneed + nn
+                                sneed = sneed + sn
+                                if nrows + 1u64 > vals.len() / 5u64 || nused + nn > names.len() || sused + sn > suffixes.len() {
+                                    truncated = 1i64
+                                } else {
+                                    vals[nrows * 5u64] = cell_int(rv, 0u64)
+                                    vals[nrows * 5u64 + 1u64] = cell_int(rv, 4u64)
+                                    vals[nrows * 5u64 + 2u64] = cell_int(rv, 3u64)
+                                    vals[nrows * 5u64 + 3u64] = nn.to_i64()
+                                    vals[nrows * 5u64 + 4u64] = sn.to_i64()
+                                    copy_cell_at(mut names, nused, rv, 1u64)
+                                    nused = nused + nn
+                                    copy_cell_at(mut suffixes, sused, rv, 2u64)
+                                    sused = sused + sn
+                                    nrows = nrows + 1u64
+                                }
+                                i = i + 1u64
+                            }
+                            out[0u64] = nrows.to_i64()
+                            out[1u64] = nused.to_i64()
+                            out[2u64] = nneed.to_i64()
+                            out[3u64] = sused.to_i64()
+                            out[4u64] = sneed.to_i64()
+                            out[5u64] = truncated
+                            nrows.to_i32()
+                        },
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn token_revoke(path: [u8], id: i64, user_id: i64, now: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at = 0", [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(user_id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn token_touch(path: [u8], id: i64, now: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_create(path: [u8], hash: [u8], code: [u8], name: [u8], ip: [u8], ua: [u8], expires_at: i64, created_at: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO device_codes(device_code_hash, user_code, client_name, client_ip, user_agent, expires_at, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", [text_val(hash), text_val(code), text_val(name), text_val(ip), text_val(ua), bsqlite.OwnedVal.Int(expires_at), bsqlite.OwnedVal.Int(created_at)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = db.last_insert_rowid(); 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_by_hash(path: [u8], hash: [u8], mut out: [i64], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let codebuf: [u8] = codebuf
+            let namebuf: [u8] = namebuf
+            let ipbuf: [u8] = ipbuf
+            let uabuf: [u8] = uabuf
+            let statusbuf: [u8] = statusbuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, user_id, last_polled_at, expires_at, created_at, user_code, client_name, client_ip, user_agent, status FROM device_codes WHERE device_code_hash = ?1", [text_val(hash)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                fill_device(mut out, rows.rows[0u64].vals.view_of(), mut codebuf, mut namebuf, mut ipbuf, mut uabuf, mut statusbuf)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_by_user_code(path: [u8], code: [u8], mut out: [i64], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let codebuf: [u8] = codebuf
+            let namebuf: [u8] = namebuf
+            let ipbuf: [u8] = ipbuf
+            let uabuf: [u8] = uabuf
+            let statusbuf: [u8] = statusbuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT id, user_id, last_polled_at, expires_at, created_at, user_code, client_name, client_ip, user_agent, status FROM device_codes WHERE user_code = ?1", [text_val(code)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                fill_device(mut out, rows.rows[0u64].vals.view_of(), mut codebuf, mut namebuf, mut ipbuf, mut uabuf, mut statusbuf)
+                                0
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_approve(path: [u8], id: i64, user_id: i64, key: [u8], now: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE device_codes SET status = 'approved', user_id = ?1, pending_key = ?2 WHERE id = ?3 AND status = 'pending' AND expires_at >= ?4", [bsqlite.OwnedVal.Int(user_id), text_val(key), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(now)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_deny(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE device_codes SET status = 'denied', pending_key = NULL WHERE id = ?1 AND status = 'pending'", [bsqlite.OwnedVal.Int(id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_pending(path: [u8], id: i64, mut out: [i64], mut keybuf: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            let keybuf: [u8] = keybuf
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let r: i32 = match query_rows(mut db, "SELECT pending_key FROM device_codes WHERE id = ?1 AND status = 'approved'", [bsqlite.OwnedVal.Int(id)]) {
+                        .Some(rows) => {
+                            if rows.rows.len() == 0u64 {
+                                1
+                            } else {
+                                let rv: [bsqlite.OwnedVal] = rows.rows[0u64].vals.view_of()
+                                if rv[0u64] is .Null {
+                                    1
+                                } else {
+                                    out[0u64] = copy_cell(mut keybuf, rv, 0u64).to_i64()
+                                    0
+                                }
+                            }
+                        },
+                        .None => -2,
+                    }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_consume_clear(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE device_codes SET status = 'consumed', pending_key = NULL WHERE id = ?1 AND status = 'approved'", [bsqlite.OwnedVal.Int(id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_mark_polled(path: [u8], id: i64, now: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "UPDATE device_codes SET last_polled_at = ?1 WHERE id = ?2", [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_delete(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM device_codes WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn device_purge(path: [u8], now: i64, mut out: [i64]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            let out: [i64] = out
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "DELETE FROM device_codes WHERE expires_at < ?1", [bsqlite.OwnedVal.Int(now)])
+                    let r: i32 = if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn migration_insert(path: [u8], version: i64, name: [u8], checksum: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "INSERT INTO schema_migrations(version, name, checksum) VALUES(?1, ?2, ?3)", [bsqlite.OwnedVal.Int(version), text_val(name), text_val(checksum)])
+                    let r: i32 = if ch < 0i64 { -4 } else { 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn begin(path: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "BEGIN IMMEDIATE", [])
+                    let r: i32 = if ch < 0i64 { -1 } else { 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn commit(path: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "COMMIT", [])
+                    let r: i32 = if ch < 0i64 { -1 } else { 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn rollback(path: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            let want: str = bytes_str(path)
+            match slot_take_db(mut slot, want.clone()) {
+                .Some(db) => {
+                    let ch: i64 = exec_changes(mut db, "ROLLBACK", [])
+                    let r: i32 = if ch < 0i64 { -1 } else { 0 }
+                    slot_put_db(mut slot, want, move db)
+                    r
+                },
+                .None => -5,
+            }
+        })
+    }
+
+    fn import_image(image: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            if !slot.image_mode {
+                return -1
+            }
+            if slot.raw != 0u64 {
+                let db: bsqlite.Database = std.hot.box_take(slot.raw)
+                slot.raw = 0u64
+                bsqlite.Database.close(move db)
+            }
+            let fresh: Vec<u8> = Vec.new()
+            let i: u64 = 0u64
+            while i < image.len() {
+                fresh.push(image[i])
+                i = i + 1u64
+            }
+            slot.image = fresh
+            slot.path = "".clone()
+            let _ = try { std.sys.Fs.remove("/cfdb.sqlite")? } catch { _ => () }
+            let _ = try { std.sys.Fs.remove("/cfdb.sqlite-wal")? } catch { _ => () }
+            let _ = try { std.sys.Fs.remove("/cfdb.sqlite-shm")? } catch { _ => () }
+            let _ = try { std.sys.Fs.remove("/cfdb.sqlite-journal")? } catch { _ => () }
+            0
+        })
+    }
+
+    fn export_image(mut out: [u8]) -> i32 {
+        cell.with_mutex(|mut slot: DbSlot| -> i32 {
+            if !slot.image_mode {
+                return -1
+            }
+            if slot.raw != 0u64 {
+                let db: bsqlite.Database = std.hot.box_take(slot.raw)
+                slot.raw = 0u64
+                bsqlite.Database.close(move db)
+            }
+            let bytes: Vec<u8> = match (try std.sys.Fs.read("/cfdb.sqlite")) {
+                .Ok(b) => b,
+                .Err(_) => slot.image.clone(),
+            }
+            let full: u64 = bytes.len()
+            let n: u64 = if full < out.len() { full } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = bytes[i]
+                i = i + 1u64
+            }
+            slot.image = bytes
+            slot.path = "".clone()
+            full.to_i32()
+        })
+    }
+}
+
+/// SELECT id, user_id, last_polled_at, expires_at, created_at,
+/// user_code, client_name, client_ip, user_agent, status row ->
+/// out [id, user_id, last_polled_at, expires_at, created_at,
+/// code_len, name_len, ip_len, ua_len, status_len].
+fn fill_device(mut out: [i64], vals: [bsqlite.OwnedVal], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) {
+    out[0u64] = cell_int(vals, 0u64)
+    out[1u64] = cell_int(vals, 1u64)
+    out[2u64] = cell_int(vals, 2u64)
+    out[3u64] = cell_int(vals, 3u64)
+    out[4u64] = cell_int(vals, 4u64)
+    out[5u64] = copy_cell(mut codebuf, vals, 5u64).to_i64()
+    out[6u64] = copy_cell(mut namebuf, vals, 6u64).to_i64()
+    out[7u64] = copy_cell(mut ipbuf, vals, 7u64).to_i64()
+    out[8u64] = copy_cell(mut uabuf, vals, 8u64).to_i64()
+    out[9u64] = copy_cell(mut statusbuf, vals, 9u64).to_i64()
+}

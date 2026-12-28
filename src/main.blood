@@ -101,7 +101,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let code: u8 = match load_config() {
             .None => 1u8,
             .Some(cfg) => {
-                provide { Shim } {
+                provide { Shim.Bsql(false) } {
                     ensure_db_parent(cfg.db_path)
                     if init_db(cfg.db_path) {
                         purge_expired(cfg.db_path.clone())

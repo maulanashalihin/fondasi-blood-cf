@@ -128,3 +128,29 @@ Remaining blockers for fondasi itself, in dependency order:
 Status vs goal: (1) probe deployed and answering — done;
 (2) DO persistence across requests/deploys — done;
 (3) fondasi blockers from build evidence — this section.
+
+## Port log (fullstack fondasi-blood -> Workers)
+
+- 2026-12-28 shim: user decision — bsqlite may replace the C shim
+  outright (no dual implementation). `Shim` is now a plain
+  shareable service (src/db/shim.blood, renamed from ffi.blood)
+  with the identical 50-op flat-buffer protocol plus
+  import_image/export_image for the CF host. One implementation:
+  `layer Shim.Bsql(image_mode)` in src/db/bsqlite_shim.blood.
+  State pattern proven in a scratch probe first: layer holds
+  Shared<Mutex<DbSlot{path,raw,image,image_mode}>>; the linear
+  Database lives in a std.hot shared box (raw u64), taken out and
+  put back per op so begin/commit span ops on one connection.
+  All 50 ops ported from ffi/shim.c spec (SQL verbatim, same out
+  layouts and 0/1/<0 codes; list ops preserve rows/used/needed/
+  truncated packing). Native mode opens files via open_rw +
+  pragmas (WAL/NORMAL/busy_timeout/foreign_keys/cache_size);
+  image mode seeds a MemFs file from the stored image and
+  exports it back on close. FFI block removed from package.blood.
+  All `provide { Shim }` sites (50) now provide Shim.Bsql(false);
+  db colocated tests gained std.sys.SystemFs (real temp files).
+  Broken-db test: bsqlite creates missing parent dirs where the
+  C shim failed to open, so the test now plants a regular FILE
+  at the directory path (SystemFs) — fails to open on any engine.
+  Verified: blood check ok, blood test 74/74, release build ok
+  (6.8MB binary), dev-bg smoke green (register/login/todos).
