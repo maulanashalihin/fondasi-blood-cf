@@ -10,25 +10,33 @@ open it, register any email/password, and try the todos app.
 
 ## Install
 
-Two ways to get this app — pick one.
-
-Via the installer and the `fondasi` CLI:
+Run the installer first — it installs the mandatory Blood toolchain (and the fondasi CLI):
 
 ```sh
 curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
+```
+
+Then get the app, either way — scaffold it:
+
+```sh
 fondasi new blood-cf my-app
 cd my-app
 ```
 
-Via git clone:
+Or clone this repo:
 
 ```sh
-curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
 git clone https://github.com/maulanashalihin/fondasi-blood-cf.git
 cd fondasi-blood-cf
 ```
 
 Continue with Develop below: build the wasm entry, run the local harness, then deploy.
+
+## Prerequisites
+
+- Blood v0.0.25+ (via the installer above)
+- Clang + `wasm-ld` for the wasm link (macOS: Xcode CLT + `brew install lld`; Linux: clang + lld)
+- Bun (local test harness) and wrangler logged in (`wrangler login`, or the `cf` CLI) for deploy.
 
 ## How it runs on Cloudflare
 
@@ -146,13 +154,6 @@ Notes:
 - Embedded fingerprinted CSS/JS/favicon; `/health` (static) and
   `/healthz` (DB ping) endpoints.
 
-## Prerequisites
-
-- Clang 16+ / Xcode CLT and `wasm-ld` for the wasm link
-  (the Blood toolchain itself comes from the installer above).
-- Bun (local test harness) and wrangler logged in
-  (`wrangler login`, or the `cf` CLI) for deploy.
-
 ## Develop
 
 ```sh
@@ -166,7 +167,7 @@ bun tools/fondasi-cf/cf/local-test.mjs
 # Run the real Worker locally in workerd:
 cd tools/fondasi-cf/cf && wrangler dev
 
-# Blood check + test suite (74 tests):
+# Blood check + test suite (75 tests):
 ./scripts/dev.sh check
 ./scripts/dev.sh test
 ```
