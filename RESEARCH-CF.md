@@ -221,6 +221,35 @@ Status vs goal: (1) probe deployed and answering — done;
 - 2026-12-28 docs: README.md and AGENTS.md rewritten for this
   repo (dual-target architecture, CF deploy/runbook, entry rules
   incl. the no-fork trap, current limits); pushed to cf main.
+- 2026-12-28 fase-2 research (DO SQLite storage backend):
+  docs + live probe (`tools/dosql-probe`, Blood layer over one
+  host import `cf_do_sql`; wire = tagged cells both ways,
+  header rows/cols/changes/lastRowId). Verified locally
+  (bun:sqlite) and deployed on CF (fondasi-dosql-probe):
+  step counts persist 1..5 in DO SQL; user_create +
+  user_by_email + todo_count ops work unchanged. Key API
+  findings: sql.exec rejects BEGIN/SAVEPOINT (transactions only
+  via transactionSync inside ONE host call; each exec is an
+  implicit transaction, multi-statement exec atomic); cursor
+  has rowsRead/rowsWritten but NO lastInsertRowid (host runs
+  SELECT last_insert_rowid()); JS numbers are 52-bit (schema
+  values are ids/epoch-ms, safe); limits 100 params/query,
+  100KB statement, 8MB blob/row; cursors must be consumed
+  synchronously. Bun allows BEGIN (host divergence abstracted
+  by the layer). Migration plan for the real app: new
+  `Shim.DoSql` layer reusing this wire/helpers (handlers and
+  the 52-op Shim surface unchanged); begin/commit/rollback ops
+  become no-ops (per-exec atomicity; compound ApproveDeviceMint
+  is safe by its orphan-token design, ConsumeDeviceKey is
+  changes-guarded); DO-flavored init_db applies each migration
+  as ONE multi-statement exec (up + checksum insert, literal
+  values are consts/hex — crash window closed); import/export
+  image ops retired; data migration is a one-time job
+  (export current image file -> dump -> import into DO SQL via
+  a temporary route/script). Bonus vs image mode: DO SQL has
+  PITR bookmarks (30d) and `cf durable-objects export` downloads
+  the .sqlite file; rows-written billing replaces whole-image
+  puts. NOT yet implemented in the app — probe only.
 - 2026-12-28 docs v3: README/AGENTS rewritten CF-only (no
   dual-target framing; develop = build.sh + harness + wrangler
   dev, deploy = wrangler). prompts/ systemd guides replaced by

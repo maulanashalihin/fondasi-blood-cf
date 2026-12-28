@@ -1,0 +1,16 @@
+/// Fase-2 research probe (branch experiment/bsqlite-wasm):
+/// Shim-style ops over a host SQL import (Bun sqlite locally,
+/// Durable Object SQLite storage on Cloudflare). See RESEARCH-CF.md.
+Package {
+    name: "dosql_probe"
+    version: "0.1.0"
+    entry: "dosql_probe.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["cf_do_sql", "dosql_step", "dosql_txn"]
+        common: Link {
+            ld_flags: ["--allow-undefined"]
+        }
+    }
+    deps: []
+}
