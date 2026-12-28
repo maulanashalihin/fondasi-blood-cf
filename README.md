@@ -8,6 +8,25 @@ deployed on **Cloudflare Workers + Durable Objects**.
 open it, register any email/password, and try the todos app.
 (Public demo instance; its data persists in the Durable Object.)
 
+## Install
+
+1. **Run the installer first** — it installs the Blood toolchain
+   (and the `fondasi` CLI):
+
+   ```sh
+   curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
+   ```
+
+2. **Then clone this repo**:
+
+   ```sh
+   git clone https://github.com/maulanashalihin/fondasi-blood-cf.git
+   cd fondasi-blood-cf
+   ```
+
+   Continue with [Develop](#develop) below: build the wasm entry,
+   run the local harness, then deploy.
+
 ## How it runs on Cloudflare
 
 ```
@@ -126,8 +145,8 @@ Notes:
 
 ## Prerequisites
 
-- Blood v0.0.25+ toolchain (`~/.blood`), Clang 16+ / Xcode CLT,
-  `wasm-ld` for the wasm link.
+- Clang 16+ / Xcode CLT and `wasm-ld` for the wasm link
+  (the Blood toolchain itself comes from the installer above).
 - Bun (local test harness) and wrangler logged in
   (`wrangler login`, or the `cf` CLI) for deploy.
 
