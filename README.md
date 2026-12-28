@@ -156,25 +156,50 @@ Notes:
 
 ## Develop
 
+Build the wasm first. A fresh clone/scaffold has no `app.wasm`
+(it is a gitignored build artifact), and `wrangler dev` fails with
+ENOENT until it exists. Rebuild after every Blood change — never
+test or deploy a stale wasm.
+
 ```sh
-# Build the wasm entry -> tools/fondasi-cf/cf/src/app.wasm (gitignored)
 ./tools/fondasi-cf/cf/build.sh
+```
 
-# Local end-to-end harness: register -> session -> create todo ->
-# isolate restart over the same DB file. Must print LOCALTEST PASS.
+Prints the wasm size and its gzip size.
+
+Local end-to-end harness — register -> session -> create todo ->
+isolate restart over the same DB file. Must print `LOCALTEST PASS`:
+
+```sh
 bun tools/fondasi-cf/cf/local-test.mjs
+```
 
-# Run the real Worker locally in workerd:
+The harness database is `/tmp/fondasi-cf-local-test.db`; delete
+that file to reset it to empty.
+
+Run the real Worker locally in workerd (`http://localhost:8787`):
+
+```sh
 cd tools/fondasi-cf/cf && wrangler dev
+```
 
-# Blood check + test suite (75 tests):
+Local Durable Object state lives in `tools/fondasi-cf/cf/.wrangler/`
+(gitignored); delete that directory to reset local data.
+
+Blood check + test suite (75 tests), from the repo root
+(`dev.sh` fetches dependencies on a fresh clone):
+
+```sh
 ./scripts/dev.sh check
 ./scripts/dev.sh test
 ```
 
-Edit → rebuild (`cf/build.sh`) → re-run the harness. After changes
-to Blood code, the wasm must be rebuilt before testing or deploying —
-`app.wasm` is a build artifact.
+The loop: edit -> `check`/`test` -> rebuild the wasm (`build.sh`)
+-> harness -> `wrangler dev`.
+
+If you edit `web/assets/input.css`, regenerate the committed CSS
+const with `./scripts/dev.sh css` (needs Bun). Favicon changes use
+`./scripts/dev.sh favicon`. Never hand-edit the generated files.
 
 ## Deploy
 
