@@ -2,30 +2,30 @@
 ///
 /// One exported call per HTTP request, marshalled by the JS host
 /// (cf/src/index.js) inside a single Durable Object:
-///   fondasi_handle(env, req, image, resp_out, image_out) -> i64
+///   fondasi_handle(env, req, resp_out) -> i64
 /// - `env`: `KEY=value` lines (BASE_URL, APP_ENV, GOOGLE_*).
 /// - `req`: request line, header lines, blank line, body — all
 ///   `\n`-separated (urlencoded/form bodies are text; binary
 ///   bodies are out of scope for this v1 host).
-/// - `image`: the DO-stored bsqlite DB image (empty first run).
 /// - `resp_out`: `${status}\n${content_type}\n${headers}\n
-///   ---BODY---\n${body}`; return value packs byte lengths as
-///   image_len * 2^32 + resp_len (>= 0), or a negative stage code
-///   (-1 import, -2 init_db, -4 resp buffer too small, -5 image
-///   export failed/too small). The JS host splits with BigInt.
+///   ---BODY---\n${body}`; return value is its byte length
+///   (>= 0), or a negative stage code (-2 init_db, -4 resp
+///   buffer too small). Storage lives in DO SQL directly — no
+///   image import/export anymore (see dosql_shim.blood).
 ///
 /// Writes run synchronously via WriteTransport.Direct: Blood wasm
 /// tasks do not schedule a forked channel worker from a plain
 /// export (see RESEARCH-CF.md), so the group-commit actor cannot
 /// run here; each job executes in its own transaction instead.
 /// Host services the freestanding wasm cannot supply itself are
-/// bridged from JS: entropy (crypto.getRandomValues) and the
-/// clock (Date.now).
+/// bridged from JS: entropy (crypto.getRandomValues), the clock
+/// (Date.now), and SQL itself (env.cf_do_sql over DO storage).
 namespace fondasi_cf
 
 pub shareable extern service CfHost {
     fn random_fill(mut out: [u8]) -> i32 = "cf_random_fill"
     fn now_ns() -> u64 = "cf_now_ns"
+    fn do_sql(sql: [u8], params: [u8], mut out: [u8]) -> i32 = "cf_do_sql"
 }
 
 layer CfRandomLive: std.sys.Random needs { CfHost } {
@@ -153,15 +153,965 @@ fn copy_bytes_into(mut buf: [u8], at: u64, src: [u8]) -> u64 {
     src.len()
 }
 
+pub enum SqlVal {
+    Null,
+    Int(i64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+pub struct SqlResult {
+    rows: u64,
+    cols: u64,
+    changes: i64,
+    last_rowid: i64,
+    cells: Vec<SqlVal>,
+}
+
+fn push_u32le(mut buf: Vec<u8>, n: u32) {
+    let v: u64 = n.to_u64()
+    buf.push((v % 256u64).to_u8())
+    buf.push(((v / 256u64) % 256u64).to_u8())
+    buf.push(((v / 65536u64) % 256u64).to_u8())
+    buf.push(((v / 16777216u64) % 256u64).to_u8())
+}
+
+fn push_i64le(mut buf: Vec<u8>, n: i64) {
+    let v: u64 = n.to_u64()
+    let i: u64 = 0u64
+    let div: u64 = 1u64
+    while i < 8u64 {
+        buf.push(((v / div) % 256u64).to_u8())
+        if i < 7u64 {
+            div = div * 256u64
+        }
+        i = i + 1u64
+    }
+}
+
+fn enc_null(mut buf: Vec<u8>) {
+    buf.push(0u8)
+    push_u32le(mut buf, 0u32)
+}
+
+fn enc_int(mut buf: Vec<u8>, n: i64) {
+    buf.push(1u8)
+    push_u32le(mut buf, 8u32)
+    push_i64le(mut buf, n)
+}
+
+fn enc_text(mut buf: Vec<u8>, b: [u8]) {
+    buf.push(2u8)
+    push_u32le(mut buf, b.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.len() {
+        buf.push(b[i])
+        i = i + 1u64
+    }
+}
+
+fn enc_blob(mut buf: Vec<u8>, b: [u8]) {
+    buf.push(3u8)
+    push_u32le(mut buf, b.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.len() {
+        buf.push(b[i])
+        i = i + 1u64
+    }
+}
+
+fn read_u32le(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u64() + b[pos + 1u64].to_u64() * 256u64 + b[pos + 2u64].to_u64() * 65536u64 + b[pos + 3u64].to_u64() * 16777216u64).to_u32()
+}
+
+fn read_i64le(b: [u8], pos: u64) -> i64 {
+    let lo: u64 = read_u32le(b, pos).to_u64()
+    let hi: u64 = read_u32le(b, pos + 4u64).to_u64()
+    (lo + hi * 4294967296u64).to_i64()
+}
+
+fn decode_result(out: Vec<u8>, need: u64) -> Option<SqlResult> {
+    if need < 24u64 {
+        return Option.None
+    }
+    let rows: u64 = read_u32le(out, 0u64).to_u64()
+    let cols: u64 = read_u32le(out, 4u64).to_u64()
+    let changes: i64 = read_i64le(out, 8u64)
+    let last_rowid: i64 = read_i64le(out, 16u64)
+    let cells: Vec<SqlVal> = Vec.new()
+    let total: u64 = rows * cols
+    let pos: u64 = 24u64
+    let idx: u64 = 0u64
+    while idx < total {
+        if pos + 5u64 > need {
+            return Option.None
+        }
+        let tag: u8 = out[pos]
+        let len: u64 = read_u32le(out, pos + 1u64).to_u64()
+        let start: u64 = pos + 5u64
+        if start + len > need {
+            return Option.None
+        }
+        if tag == 1u8 {
+            if len != 8u64 {
+                return Option.None
+            }
+            cells.push(SqlVal.Int(read_i64le(out, start)))
+        } else if tag == 2u8 || tag == 3u8 {
+            let bytes: Vec<u8> = Vec.new()
+            let i: u64 = 0u64
+            while i < len {
+                bytes.push(out[start + i])
+                i = i + 1u64
+            }
+            if tag == 2u8 {
+                cells.push(SqlVal.Text(bytes))
+            } else {
+                cells.push(SqlVal.Blob(bytes))
+            }
+        } else if tag == 0u8 {
+            cells.push(SqlVal.Null)
+        } else {
+            return Option.None
+        }
+        pos = start + len
+        idx = idx + 1u64
+    }
+    .Some(SqlResult { rows, cols, changes, last_rowid, cells })
+}
+
+fn run_sql(sql: str, params: Vec<u8>) -> Option<SqlResult> needs { CfHost } {
+    let cap: u64 = 65536u64
+    loop {
+        let out: Vec<u8> = Vec.filled(cap, 0u8)
+        let rc: i32 = CfHost.do_sql(sql, params.view_of(), mut out)
+        if rc < 0 {
+            return Option.None
+        }
+        let need: u64 = rc.to_u64()
+        if need <= cap {
+            return decode_result(out, need)
+        }
+        cap = need
+    }
+}
+
+fn exec_changes(sql: str, params: Vec<u8>) -> i64 needs { CfHost } {
+    match run_sql(sql, params) {
+        .Some(r) => r.changes,
+        .None => -1i64,
+    }
+}
+
+fn cell_int(vals: [SqlVal], idx: u64) -> i64 {
+    if vals[idx] is .Int(n) {
+        return n
+    }
+    0i64
+}
+
+fn cell_text_len(vals: [SqlVal], idx: u64) -> u64 {
+    if vals[idx] is .Text(s) {
+        return s.len()
+    }
+    if vals[idx] is .Blob(s) {
+        return s.len()
+    }
+    0u64
+}
+
+fn copy_bytes_at(mut buf: [u8], at: u64, src: [u8]) -> u64 {
+    let full: u64 = src.len()
+    let room: u64 = if buf.len() > at { buf.len() - at } else { 0u64 }
+    let n: u64 = if full < room { full } else { room }
+    let i: u64 = 0u64
+    while i < n {
+        buf[at + i] = src[i]
+        i = i + 1u64
+    }
+    full
+}
+
+fn copy_cell_at(mut buf: [u8], at: u64, vals: [SqlVal], idx: u64) -> u64 {
+    match vals[idx] {
+        .Text(s) => copy_bytes_at(mut buf, at, s.view_of()),
+        .Blob(s) => copy_bytes_at(mut buf, at, s.view_of()),
+        _ => 0u64,
+    }
+}
+
+fn copy_cell(mut buf: [u8], vals: [SqlVal], idx: u64) -> u64 {
+    copy_cell_at(mut buf, 0u64, vals, idx)
+}
+
+fn fill_user(mut out: [i64], vals: [SqlVal], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) {
+    out[0u64] = cell_int(vals, 0u64)
+    out[1u64] = cell_int(vals, 6u64)
+    out[2u64] = copy_cell(mut emailbuf, vals, 1u64).to_i64()
+    out[3u64] = copy_cell(mut passbuf, vals, 2u64).to_i64()
+    out[4u64] = copy_cell(mut namebuf, vals, 3u64).to_i64()
+    out[5u64] = copy_cell(mut rolebuf, vals, 4u64).to_i64()
+    out[6u64] = cell_int(vals, 5u64)
+    out[7u64] = copy_cell(mut googlebuf, vals, 7u64).to_i64()
+}
+
+fn fill_device(mut out: [i64], vals: [SqlVal], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) {
+    out[0u64] = cell_int(vals, 0u64)
+    out[1u64] = cell_int(vals, 1u64)
+    out[2u64] = cell_int(vals, 2u64)
+    out[3u64] = cell_int(vals, 3u64)
+    out[4u64] = cell_int(vals, 4u64)
+    out[5u64] = copy_cell(mut codebuf, vals, 5u64).to_i64()
+    out[6u64] = copy_cell(mut namebuf, vals, 6u64).to_i64()
+    out[7u64] = copy_cell(mut ipbuf, vals, 7u64).to_i64()
+    out[8u64] = copy_cell(mut uabuf, vals, 8u64).to_i64()
+    out[9u64] = copy_cell(mut statusbuf, vals, 9u64).to_i64()
+}
+
+layer DosqlShim: fondasi_blood.Shim needs { CfHost } {
+    fn ensure(path: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        match run_sql("SELECT 1", params) {
+            .Some(_) => 0,
+            .None => -5,
+        }
+    }
+
+    fn exec(path: [u8], sql: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        match run_sql(bytes_str(sql), params) {
+            .Some(_) => 0,
+            .None => -1,
+        }
+    }
+
+    fn query_int(path: [u8], sql: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        match run_sql(bytes_str(sql), params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    out[0u64] = cell_int(r.cells.view_of(), 0u64)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn query_text(path: [u8], sql: [u8], mut buf: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        match run_sql(bytes_str(sql), params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    out[0u64] = copy_cell(mut buf, r.cells.view_of(), 0u64).to_i64()
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn user_by_email(path: [u8], email: [u8], mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, email)
+        match run_sql("SELECT id, email, pass_hash, name, role, email_verified_at, created_at, google_id FROM users WHERE email = ?1", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    fill_user(mut out, r.cells.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn user_by_google_id(path: [u8], gid: [u8], mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, gid)
+        match run_sql("SELECT id, email, pass_hash, name, role, email_verified_at, created_at, google_id FROM users WHERE google_id = ?1 AND google_id <> ''", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    fill_user(mut out, r.cells.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn user_create(path: [u8], email: [u8], pass: [u8], name: [u8], google: [u8], email_verified_at: i64, created_at: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, email)
+        enc_text(mut params, pass)
+        enc_text(mut params, name)
+        enc_int(mut params, created_at)
+        enc_text(mut params, google)
+        enc_int(mut params, email_verified_at)
+        match run_sql("INSERT INTO users(email, pass_hash, name, created_at, google_id, email_verified_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params) {
+            .Some(r) => {
+                out[0u64] = r.last_rowid
+                0
+            },
+            .None => -4,
+        }
+    }
+
+    fn user_link_google(path: [u8], gid: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, gid)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE users SET google_id = ?1 WHERE id = ?2 AND google_id = ''", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn user_update_name(path: [u8], user_id: i64, name: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, name)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE users SET name = ?1 WHERE id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn user_update_password(path: [u8], user_id: i64, pass: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, pass)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE users SET pass_hash = ?1 WHERE id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn user_count_all(path: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        match run_sql("SELECT COUNT(*) FROM users", params) {
+            .Some(r) => {
+                out[0u64] = cell_int(r.cells.view_of(), 0u64)
+                0
+            },
+            .None => -2,
+        }
+    }
+
+    fn users_recent_flat(path: [u8], limit: i64, mut vals: [i64], mut emails: [u8], mut roles: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, limit)
+        match run_sql("SELECT id, email, role, email_verified_at, created_at FROM users ORDER BY id DESC LIMIT ?1", params) {
+            .None => -3,
+            .Some(r) => {
+                let nrows: u64 = 0u64
+                let eused: u64 = 0u64
+                let eneed: u64 = 0u64
+                let rused: u64 = 0u64
+                let rneed: u64 = 0u64
+                let truncated: i64 = 0i64
+                let i: u64 = 0u64
+                while i < r.rows {
+                    let rv: [SqlVal] = r.cells.view_of()[i * 5u64..i * 5u64 + 5u64]
+                    let en: u64 = cell_text_len(rv, 1u64)
+                    let rn: u64 = cell_text_len(rv, 2u64)
+                    eneed = eneed + en
+                    rneed = rneed + rn
+                    if nrows + 1u64 > vals.len() / 5u64 || eused + en > emails.len() || rused + rn > roles.len() {
+                        truncated = 1i64
+                    } else {
+                        vals[nrows * 5u64] = cell_int(rv, 0u64)
+                        vals[nrows * 5u64 + 1u64] = cell_int(rv, 3u64)
+                        vals[nrows * 5u64 + 2u64] = cell_int(rv, 4u64)
+                        vals[nrows * 5u64 + 3u64] = en.to_i64()
+                        vals[nrows * 5u64 + 4u64] = rn.to_i64()
+                        copy_cell_at(mut emails, eused, rv, 1u64)
+                        eused = eused + en
+                        copy_cell_at(mut roles, rused, rv, 2u64)
+                        rused = rused + rn
+                        nrows = nrows + 1u64
+                    }
+                    i = i + 1u64
+                }
+                out[0u64] = nrows.to_i64()
+                out[1u64] = eused.to_i64()
+                out[2u64] = eneed.to_i64()
+                out[3u64] = rused.to_i64()
+                out[4u64] = rneed.to_i64()
+                out[5u64] = truncated
+                nrows.to_i32()
+            },
+        }
+    }
+
+    fn session_create(path: [u8], hash: [u8], user_id: i64, created_at: i64, expires_at: i64) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        enc_int(mut params, user_id)
+        enc_int(mut params, created_at)
+        enc_int(mut params, expires_at)
+        let ch: i64 = exec_changes("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?1, ?2, ?3, ?4)", params)
+        if ch < 0i64 { -4 } else { 0 }
+    }
+
+    fn session_resolve(path: [u8], hash: [u8], now_ms: i64, mut out: [i64], mut emailbuf: [u8], mut passbuf: [u8], mut namebuf: [u8], mut rolebuf: [u8], mut googlebuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        enc_int(mut params, now_ms)
+        match run_sql("SELECT u.id, u.email, u.pass_hash, u.name, u.role, u.email_verified_at, u.created_at, u.google_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1 AND s.expires_at > ?2", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    fill_user(mut out, r.cells.view_of(), mut emailbuf, mut passbuf, mut namebuf, mut rolebuf, mut googlebuf)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn session_delete(path: [u8], hash: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        let ch: i64 = exec_changes("DELETE FROM sessions WHERE token_hash = ?1", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn session_delete_user(path: [u8], user_id: i64, except_hash: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_text(mut params, except_hash)
+        let ch: i64 = exec_changes("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn todo_count(path: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        match run_sql("SELECT COUNT(*) FROM todos WHERE user_id = ?1", params) {
+            .Some(r) => {
+                out[0u64] = cell_int(r.cells.view_of(), 0u64)
+                0
+            },
+            .None => -2,
+        }
+    }
+
+    fn todo_count_state(path: [u8], user_id: i64, done: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_int(mut params, done)
+        match run_sql("SELECT COUNT(*) FROM todos WHERE user_id = ?1 AND done = ?2", params) {
+            .Some(r) => {
+                out[0u64] = cell_int(r.cells.view_of(), 0u64)
+                0
+            },
+            .None => -2,
+        }
+    }
+
+    fn todo_list_flat(path: [u8], user_id: i64, limit: i64, offset: i64, mut vals: [i64], mut names: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_int(mut params, limit)
+        enc_int(mut params, offset)
+        match run_sql("SELECT id, title, done, created_at FROM todos WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3", params) {
+            .None => -3,
+            .Some(r) => {
+                let nrows: u64 = 0u64
+                let used: u64 = 0u64
+                let needed: u64 = 0u64
+                let truncated: i64 = 0i64
+                let i: u64 = 0u64
+                while i < r.rows {
+                    let rv: [SqlVal] = r.cells.view_of()[i * 4u64..i * 4u64 + 4u64]
+                    let tl: u64 = cell_text_len(rv, 1u64)
+                    needed = needed + tl
+                    if nrows + 1u64 > vals.len() / 4u64 || used + tl > names.len() {
+                        truncated = 1i64
+                    } else {
+                        vals[nrows * 4u64] = cell_int(rv, 0u64)
+                        vals[nrows * 4u64 + 1u64] = cell_int(rv, 2u64)
+                        vals[nrows * 4u64 + 2u64] = cell_int(rv, 3u64)
+                        vals[nrows * 4u64 + 3u64] = tl.to_i64()
+                        copy_cell_at(mut names, used, rv, 1u64)
+                        used = used + tl
+                        nrows = nrows + 1u64
+                    }
+                    i = i + 1u64
+                }
+                out[0u64] = nrows.to_i64()
+                out[1u64] = used.to_i64()
+                out[2u64] = needed.to_i64()
+                out[3u64] = truncated
+                nrows.to_i32()
+            },
+        }
+    }
+
+    fn todo_find(path: [u8], id: i64, user_id: i64, mut out: [i64], mut titlebuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        match run_sql("SELECT id, title, done, created_at FROM todos WHERE id = ?1 AND user_id = ?2", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    let rv: [SqlVal] = r.cells.view_of()
+                    out[0u64] = cell_int(rv, 0u64)
+                    out[1u64] = cell_int(rv, 2u64)
+                    out[2u64] = cell_int(rv, 3u64)
+                    out[3u64] = copy_cell(mut titlebuf, rv, 1u64).to_i64()
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn todo_create(path: [u8], title: [u8], user_id: i64, created_at: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_text(mut params, title)
+        enc_int(mut params, created_at)
+        match run_sql("INSERT INTO todos(user_id, title, created_at) VALUES(?1, ?2, ?3)", params) {
+            .Some(r) => {
+                out[0u64] = r.last_rowid
+                0
+            },
+            .None => -4,
+        }
+    }
+
+    fn todo_set_done(path: [u8], id: i64, user_id: i64, done: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, done)
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE todos SET done = ?1 WHERE id = ?2 AND user_id = ?3", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn todo_set_title(path: [u8], id: i64, user_id: i64, title: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, title)
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE todos SET title = ?1 WHERE id = ?2 AND user_id = ?3", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn todo_delete(path: [u8], id: i64, user_id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("DELETE FROM todos WHERE id = ?1 AND user_id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn note_create(path: [u8], user_id: i64, title: [u8], body: [u8], created_at: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_text(mut params, title)
+        enc_text(mut params, body)
+        enc_int(mut params, created_at)
+        match run_sql("INSERT INTO notes(user_id, title, body, created_at) VALUES(?1, ?2, ?3, ?4)", params) {
+            .Some(r) => {
+                out[0u64] = r.last_rowid
+                0
+            },
+            .None => -4,
+        }
+    }
+
+    fn note_find(path: [u8], id: i64, user_id: i64, mut out: [i64], mut titlebuf: [u8], mut bodybuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        match run_sql("SELECT id, title, body, created_at FROM notes WHERE id = ?1 AND user_id = ?2", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    let rv: [SqlVal] = r.cells.view_of()
+                    out[0u64] = cell_int(rv, 0u64)
+                    out[1u64] = cell_int(rv, 3u64)
+                    out[2u64] = copy_cell(mut titlebuf, rv, 1u64).to_i64()
+                    out[3u64] = copy_cell(mut bodybuf, rv, 2u64).to_i64()
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn note_list_flat(path: [u8], user_id: i64, limit: i64, offset: i64, mut vals: [i64], mut titles: [u8], mut bodies: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_int(mut params, limit)
+        enc_int(mut params, offset)
+        match run_sql("SELECT id, title, body, created_at FROM notes WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3", params) {
+            .None => -3,
+            .Some(r) => {
+                let nrows: u64 = 0u64
+                let tused: u64 = 0u64
+                let tneed: u64 = 0u64
+                let bused: u64 = 0u64
+                let bneed: u64 = 0u64
+                let truncated: i64 = 0i64
+                let i: u64 = 0u64
+                while i < r.rows {
+                    let rv: [SqlVal] = r.cells.view_of()[i * 4u64..i * 4u64 + 4u64]
+                    let tn: u64 = cell_text_len(rv, 1u64)
+                    let bn: u64 = cell_text_len(rv, 2u64)
+                    tneed = tneed + tn
+                    bneed = bneed + bn
+                    if nrows + 1u64 > vals.len() / 4u64 || tused + tn > titles.len() || bused + bn > bodies.len() {
+                        truncated = 1i64
+                    } else {
+                        vals[nrows * 4u64] = cell_int(rv, 0u64)
+                        vals[nrows * 4u64 + 1u64] = cell_int(rv, 3u64)
+                        vals[nrows * 4u64 + 2u64] = tn.to_i64()
+                        vals[nrows * 4u64 + 3u64] = bn.to_i64()
+                        copy_cell_at(mut titles, tused, rv, 1u64)
+                        tused = tused + tn
+                        copy_cell_at(mut bodies, bused, rv, 2u64)
+                        bused = bused + bn
+                        nrows = nrows + 1u64
+                    }
+                    i = i + 1u64
+                }
+                out[0u64] = nrows.to_i64()
+                out[1u64] = tused.to_i64()
+                out[2u64] = tneed.to_i64()
+                out[3u64] = bused.to_i64()
+                out[4u64] = bneed.to_i64()
+                out[5u64] = truncated
+                nrows.to_i32()
+            },
+        }
+    }
+
+    fn note_count(path: [u8], user_id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        match run_sql("SELECT COUNT(*) FROM notes WHERE user_id = ?1", params) {
+            .Some(r) => {
+                out[0u64] = cell_int(r.cells.view_of(), 0u64)
+                0
+            },
+            .None => -2,
+        }
+    }
+
+    fn note_update(path: [u8], id: i64, user_id: i64, title: [u8], body: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, title)
+        enc_text(mut params, body)
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE notes SET title = ?1, body = ?2 WHERE id = ?3 AND user_id = ?4", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn note_delete(path: [u8], id: i64, user_id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("DELETE FROM notes WHERE id = ?1 AND user_id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn token_create(path: [u8], user_id: i64, name: [u8], hash: [u8], suffix: [u8], created_at: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_text(mut params, name)
+        enc_text(mut params, hash)
+        enc_text(mut params, suffix)
+        enc_int(mut params, created_at)
+        match run_sql("INSERT INTO api_tokens(user_id, name, token_hash, key_suffix, created_at) VALUES(?1, ?2, ?3, ?4, ?5)", params) {
+            .Some(r) => {
+                out[0u64] = r.last_rowid
+                0
+            },
+            .None => -4,
+        }
+    }
+
+    fn token_by_hash(path: [u8], hash: [u8], mut out: [i64], mut namebuf: [u8], mut suffixbuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        match run_sql("SELECT id, user_id, name, key_suffix, created_at, last_used_at FROM api_tokens WHERE token_hash = ?1 AND revoked_at = 0", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    let rv: [SqlVal] = r.cells.view_of()
+                    out[0u64] = cell_int(rv, 0u64)
+                    out[1u64] = cell_int(rv, 1u64)
+                    out[2u64] = cell_int(rv, 5u64)
+                    out[3u64] = cell_int(rv, 4u64)
+                    out[4u64] = copy_cell(mut namebuf, rv, 2u64).to_i64()
+                    out[5u64] = copy_cell(mut suffixbuf, rv, 3u64).to_i64()
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn token_list_flat(path: [u8], user_id: i64, mut vals: [i64], mut names: [u8], mut suffixes: [u8], mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        match run_sql("SELECT id, name, key_suffix, created_at, last_used_at FROM api_tokens WHERE user_id = ?1 AND revoked_at = 0 ORDER BY id DESC", params) {
+            .None => -3,
+            .Some(r) => {
+                let nrows: u64 = 0u64
+                let nused: u64 = 0u64
+                let nneed: u64 = 0u64
+                let sused: u64 = 0u64
+                let sneed: u64 = 0u64
+                let truncated: i64 = 0i64
+                let i: u64 = 0u64
+                while i < r.rows {
+                    let rv: [SqlVal] = r.cells.view_of()[i * 5u64..i * 5u64 + 5u64]
+                    let nn: u64 = cell_text_len(rv, 1u64)
+                    let sn: u64 = cell_text_len(rv, 2u64)
+                    nneed = nneed + nn
+                    sneed = sneed + sn
+                    if nrows + 1u64 > vals.len() / 5u64 || nused + nn > names.len() || sused + sn > suffixes.len() {
+                        truncated = 1i64
+                    } else {
+                        vals[nrows * 5u64] = cell_int(rv, 0u64)
+                        vals[nrows * 5u64 + 1u64] = cell_int(rv, 4u64)
+                        vals[nrows * 5u64 + 2u64] = cell_int(rv, 3u64)
+                        vals[nrows * 5u64 + 3u64] = nn.to_i64()
+                        vals[nrows * 5u64 + 4u64] = sn.to_i64()
+                        copy_cell_at(mut names, nused, rv, 1u64)
+                        nused = nused + nn
+                        copy_cell_at(mut suffixes, sused, rv, 2u64)
+                        sused = sused + sn
+                        nrows = nrows + 1u64
+                    }
+                    i = i + 1u64
+                }
+                out[0u64] = nrows.to_i64()
+                out[1u64] = nused.to_i64()
+                out[2u64] = nneed.to_i64()
+                out[3u64] = sused.to_i64()
+                out[4u64] = sneed.to_i64()
+                out[5u64] = truncated
+                nrows.to_i32()
+            },
+        }
+    }
+
+    fn token_revoke(path: [u8], id: i64, user_id: i64, now: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, now)
+        enc_int(mut params, id)
+        enc_int(mut params, user_id)
+        let ch: i64 = exec_changes("UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at = 0", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn token_touch(path: [u8], id: i64, now: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, now)
+        enc_int(mut params, id)
+        let ch: i64 = exec_changes("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_create(path: [u8], hash: [u8], code: [u8], name: [u8], ip: [u8], ua: [u8], expires_at: i64, created_at: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        enc_text(mut params, code)
+        enc_text(mut params, name)
+        enc_text(mut params, ip)
+        enc_text(mut params, ua)
+        enc_int(mut params, expires_at)
+        enc_int(mut params, created_at)
+        match run_sql("INSERT INTO device_codes(device_code_hash, user_code, client_name, client_ip, user_agent, expires_at, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", params) {
+            .Some(r) => {
+                out[0u64] = r.last_rowid
+                0
+            },
+            .None => -4,
+        }
+    }
+
+    fn device_by_hash(path: [u8], hash: [u8], mut out: [i64], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, hash)
+        match run_sql("SELECT id, user_id, last_polled_at, expires_at, created_at, user_code, client_name, client_ip, user_agent, status FROM device_codes WHERE device_code_hash = ?1", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    fill_device(mut out, r.cells.view_of(), mut codebuf, mut namebuf, mut ipbuf, mut uabuf, mut statusbuf)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn device_by_user_code(path: [u8], code: [u8], mut out: [i64], mut codebuf: [u8], mut namebuf: [u8], mut ipbuf: [u8], mut uabuf: [u8], mut statusbuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_text(mut params, code)
+        match run_sql("SELECT id, user_id, last_polled_at, expires_at, created_at, user_code, client_name, client_ip, user_agent, status FROM device_codes WHERE user_code = ?1", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    fill_device(mut out, r.cells.view_of(), mut codebuf, mut namebuf, mut ipbuf, mut uabuf, mut statusbuf)
+                    0
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn device_approve(path: [u8], id: i64, user_id: i64, key: [u8], now: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, user_id)
+        enc_text(mut params, key)
+        enc_int(mut params, id)
+        enc_int(mut params, now)
+        let ch: i64 = exec_changes("UPDATE device_codes SET status = 'approved', user_id = ?1, pending_key = ?2 WHERE id = ?3 AND status = 'pending' AND expires_at >= ?4", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_deny(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        let ch: i64 = exec_changes("UPDATE device_codes SET status = 'denied', pending_key = NULL WHERE id = ?1 AND status = 'pending'", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_pending(path: [u8], id: i64, mut out: [i64], mut keybuf: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        match run_sql("SELECT pending_key FROM device_codes WHERE id = ?1 AND status = 'approved'", params) {
+            .Some(r) => {
+                if r.rows == 0u64 {
+                    1
+                } else {
+                    let rv: [SqlVal] = r.cells.view_of()
+                    if rv[0u64] is .Null {
+                        1
+                    } else {
+                        out[0u64] = copy_cell(mut keybuf, rv, 0u64).to_i64()
+                        0
+                    }
+                }
+            },
+            .None => -2,
+        }
+    }
+
+    fn device_consume_clear(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        let ch: i64 = exec_changes("UPDATE device_codes SET status = 'consumed', pending_key = NULL WHERE id = ?1 AND status = 'approved'", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_mark_polled(path: [u8], id: i64, now: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, now)
+        enc_int(mut params, id)
+        let ch: i64 = exec_changes("UPDATE device_codes SET last_polled_at = ?1 WHERE id = ?2", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_delete(path: [u8], id: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, id)
+        let ch: i64 = exec_changes("DELETE FROM device_codes WHERE id = ?1", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn device_purge(path: [u8], now: i64, mut out: [i64]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, now)
+        let ch: i64 = exec_changes("DELETE FROM device_codes WHERE expires_at < ?1", params)
+        if ch < 0i64 { -4 } else { out[0u64] = ch; 0 }
+    }
+
+    fn migration_insert(path: [u8], version: i64, name: [u8], checksum: [u8]) -> i32 {
+        let params: Vec<u8> = Vec.new()
+        enc_int(mut params, version)
+        enc_text(mut params, name)
+        enc_text(mut params, checksum)
+        let ch: i64 = exec_changes("INSERT INTO schema_migrations(version, name, checksum) VALUES(?1, ?2, ?3)", params)
+        if ch < 0i64 { -4 } else { 0 }
+    }
+
+    fn begin(path: [u8]) -> i32 {
+        0
+    }
+
+    fn commit(path: [u8]) -> i32 {
+        0
+    }
+
+    fn rollback(path: [u8]) -> i32 {
+        0
+    }
+
+    fn import_image(image: [u8]) -> i32 {
+        0
+    }
+
+    fn export_image(mut out: [u8]) -> i32 {
+        -1
+    }
+}
+
+/// Migrations for the DO SQL backend: each pending migration's
+/// up-SQL and its schema_migrations row land in ONE exec call
+/// (DO SQL execs are implicit transactions, and BEGIN is
+/// rejected there), so a crash cannot leave a half-applied
+/// migration. Literal interpolation is safe here: version is an
+/// i64, names are internal [a-z_] consts, checksums are hex.
+fn init_db_do() -> bool needs { fondasi_blood.Shim, std.sys.Stdio } {
+    if fondasi_blood.Shim.exec("/cfdb", "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)") != 0 {
+        return false
+    }
+    for mig in fondasi_blood.all_migrations().view_of() {
+        let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let out: Vec<i64> = [0i64]
+        let rc: i32 = fondasi_blood.Shim.query_text("/cfdb", "SELECT checksum FROM schema_migrations WHERE version = ${mig.version}", mut buf, mut out)
+        let want: str = fondasi_blood.migration_checksum(mig.up)
+        if rc == 0 {
+            let stored: str = fondasi_blood.str_from_buf(buf, out[0u64].to_u64())
+            if stored != want {
+                std.sys.Stdio.eprintln("migration ${mig.version} checksum mismatch — schema drift")
+                return false
+            }
+        } else if rc == 1 {
+            let sql: str = "${mig.up}INSERT INTO schema_migrations(version, name, checksum) VALUES (${mig.version}, '${mig.name}', '${want}');"
+            if fondasi_blood.Shim.exec("/cfdb", sql) != 0 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
 @export("fondasi_handle")
-pub fn handle(env: [u8], req: [u8], image: [u8], mut resp: [u8], mut imgout: [u8]) -> i64 {
-    provide { CfHost, std.sys.MemFs(), std.sys.Stdio.Null, fondasi_blood.Shim.Bsql(true), CfClockLive, CfRandomLive, http.Client.Stub(http.ClientStubConfig.empty()) } {
+pub fn handle(env: [u8], req: [u8], mut resp: [u8]) -> i64 {
+    provide { CfHost, std.sys.MemFs(), std.sys.Stdio.Null, DosqlShim, CfClockLive, CfRandomLive, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let code: i32 = 0
         let resp_len: i32 = 0
-        let img_len: i32 = 0
-        if fondasi_blood.Shim.import_image(image) != 0 {
-            code = -1
-        } else if !fondasi_blood.init_db("/cfdb") {
+        if !init_db_do() {
             code = -2
         } else {
             let cfg: fondasi_blood.Config = cf_config(bytes_str(env))
@@ -182,16 +1132,8 @@ pub fn handle(env: [u8], req: [u8], image: [u8], mut resp: [u8], mut imgout: [u8
                     code = -4
                 }
             }
-            if code == 0 {
-                let ilen: i32 = fondasi_blood.Shim.export_image(mut imgout)
-                if ilen < 0 || ilen.to_u64() > imgout.len() {
-                    code = -5
-                } else {
-                    img_len = ilen
-                }
-            }
         }
-        if code != 0 { code.to_i64() } else { img_len.to_i64() * 4294967296i64 + resp_len.to_i64() }
+        if code != 0 { code.to_i64() } else { resp_len.to_i64() }
     }
 }
 

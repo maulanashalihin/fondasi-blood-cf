@@ -260,3 +260,14 @@ Status vs goal: (1) probe deployed and answering — done;
   image lifecycle, migrations per request, per-job transactions,
   durability, whole-image cost, backup note) + matching lifecycle
   note in AGENTS.md Stack.
+
+- 2026-12-28 fase-2 implementation: `Shim.DoSql` layer
+  (tools/fondasi-cf/src/dosql_shim.blood merged into the single
+  entry file) implements all 52 Shim ops over cf_do_sql;
+  fondasi_handle v2 (env, req, resp) with init_db_do (one atomic
+  multi-statement exec per migration, no BEGIN). Binary shrinks
+  5.9MB -> 1.2MB raw (435KB gz) without bsqlite. Local harness
+  (bun:sqlite file host) passes register/session/todos/restart.
+  Bun prepare() silently runs only the first statement of a
+  multi-statement exec — local host falls back to db.exec for
+  multi-statement SQL (CF exec handles it natively).

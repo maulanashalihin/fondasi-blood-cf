@@ -72,9 +72,9 @@ const MIGRATION_8: Migration = Migration {
 /// Local migration shape (the Shim service is the DB layer now; the old
 /// `sql.Migration` type from pkg/sql is no longer used).
 pub struct Migration {
-    version: i64,
-    name: str,
-    up: str,
+    pub version: i64,
+    pub name: str,
+    pub up: str,
 }
 
 pub fn all_migrations() -> Vec<Migration> {
@@ -92,7 +92,7 @@ pub fn all_migrations() -> Vec<Migration> {
     ]
 }
 
-fn migration_checksum(up: str) -> str {
+pub fn migration_checksum(up: str) -> str {
     std.enc.hex_32(std.crypto.sha256(up))
 }
 

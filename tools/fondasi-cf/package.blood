@@ -6,7 +6,7 @@ Package {
     entry: "fondasi_cf.main"
     src: "src"
     ffi: Ffi {
-        symbols: ["cf_random_fill", "cf_now_ns", "fondasi_handle"]
+        symbols: ["cf_random_fill", "cf_now_ns", "cf_do_sql", "fondasi_handle"]
         common: Link {
             ld_flags: ["--allow-undefined"]
         }
