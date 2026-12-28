@@ -1,6 +1,7 @@
 # fondasi-blood-cf
 
 [![CI](https://github.com/maulanashalihin/fondasi-blood-cf/actions/workflows/ci.yml/badge.svg)](https://github.com/maulanashalihin/fondasi-blood-cf/actions)
+[![Coverage](https://codecov.io/gh/maulanashalihin/fondasi-blood-cf/graph/badge.svg)](https://codecov.io/gh/maulanashalihin/fondasi-blood-cf)
 [![Blood](https://img.shields.io/badge/blood-0.0.25%2B-red)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
