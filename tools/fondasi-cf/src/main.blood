@@ -1,4 +1,199 @@
+/// Cloudflare Workers entry for fondasi_blood.
+///
+/// One exported call per HTTP request, marshalled by the JS host
+/// (cf/src/index.js) inside a single Durable Object:
+///   fondasi_handle(env, req, image, resp_out, image_out) -> i64
+/// - `env`: `KEY=value` lines (BASE_URL, APP_ENV, GOOGLE_*).
+/// - `req`: request line, header lines, blank line, body — all
+///   `\n`-separated (urlencoded/form bodies are text; binary
+///   bodies are out of scope for this v1 host).
+/// - `image`: the DO-stored bsqlite DB image (empty first run).
+/// - `resp_out`: `${status}\n${content_type}\n${headers}\n
+///   ---BODY---\n${body}`; return value packs byte lengths as
+///   image_len * 2^32 + resp_len (>= 0), or a negative stage code
+///   (-1 import, -2 init_db, -4 resp buffer too small, -5 image
+///   export failed/too small). The JS host splits with BigInt.
+///
+/// Writes run synchronously via WriteTransport.Direct: Blood wasm
+/// tasks do not schedule a forked channel worker from a plain
+/// export (see RESEARCH-CF.md), so the group-commit actor cannot
+/// run here; each job executes in its own transaction instead.
+/// Host services the freestanding wasm cannot supply itself are
+/// bridged from JS: entropy (crypto.getRandomValues) and the
+/// clock (Date.now).
 namespace fondasi_cf
+
+pub shareable extern service CfHost {
+    fn random_fill(mut out: [u8]) -> i32 = "cf_random_fill"
+    fn now_ns() -> u64 = "cf_now_ns"
+}
+
+layer CfRandomLive: std.sys.Random needs { CfHost } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let buf: Vec<u8> = Vec.filled(n, 0u8)
+        let _ = CfHost.random_fill(mut buf)
+        buf
+    }
+}
+
+layer CfClockLive: std.sys.Clock needs { CfHost } {
+    fn now() -> u64 {
+        CfHost.now_ns()
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: CfHost.now_ns().to_i64() }
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0i64
+    }
+
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+    }
+}
+
+fn bytes_str(b: [u8]) -> str {
+    std.bytes.to_str(b) ?? "".clone()
+}
+
+fn env_get(env: str, key: str) -> str {
+    let want: str = "${key}="
+    for line in env.split("\n") {
+        if line.starts_with(want) {
+            return line[want.len()..line.len()].clone()
+        }
+    }
+    "".clone()
+}
+
+fn cf_config(env: str) -> fondasi_blood.Config {
+    let base_url: str = env_get(env, "BASE_URL")
+    let base_url: str = if base_url.len() > 0u64 { base_url } else { "http://localhost:8082".clone() }
+    let app_env: str = env_get(env, "APP_ENV")
+    let app_env: str = if app_env.len() > 0u64 { app_env } else { "prod".clone() }
+    fondasi_blood.Config {
+        port: 8082u16,
+        bind_addr: http.LOOPBACK,
+        db_path: "/cfdb".clone(),
+        base_url,
+        env: app_env,
+        workers: 1u64,
+        started_at_ms: 0i64,
+        bench_enabled: false,
+        trust_proxy: true,
+        enable_json_api: false,
+        access_log: "off".clone(),
+        public_dir: "public".clone(),
+        google_client_id: env_get(env, "GOOGLE_CLIENT_ID"),
+        google_client_secret: env_get(env, "GOOGLE_CLIENT_SECRET"),
+        google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(),
+        google_token_url: "https://oauth2.googleapis.com/token".clone(),
+        google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone(),
+    }
+}
+
+fn join_headers(block: str) -> str {
+    let out: str = ""
+    if block.len() == 0u64 {
+        return out
+    }
+    for line in block.split("\n") {
+        if line.len() > 0u64 {
+            out = "$out$line\r\n"
+        }
+    }
+    out
+}
+
+fn parse_req(req: str) -> (http.Method, str, str, str) {
+    let nl: u64 = req.find("\n") ?? req.len()
+    let first: str = req[0u64..nl].clone()
+    let rest: str = if nl < req.len() { req[nl + 1u64..req.len()].clone() } else { "".clone() }
+    let sp: u64 = first.find(" ") ?? first.len()
+    let method_s: str = first[0u64..sp].clone()
+    let path: str = if sp < first.len() { first[sp + 1u64..first.len()].clone() } else { "/".clone() }
+    let sep: u64 = rest.find("\n\n") ?? rest.len()
+    let head_block: str = rest[0u64..sep].clone()
+    let body: str = if sep + 2u64 <= rest.len() { rest[sep + 2u64..rest.len()].clone() } else { "".clone() }
+    let method: http.Method = match method_s {
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "PATCH" => http.Method.Patch,
+        "DELETE" => http.Method.Delete,
+        "HEAD" => http.Method.Head,
+        "OPTIONS" => http.Method.Options,
+        _ => http.Method.Get,
+    }
+    (method, path, join_headers(head_block), body)
+}
+
+fn copy_str_into(mut buf: [u8], at: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let room: u64 = if buf.len() > at { buf.len() - at } else { 0u64 }
+    let n: u64 = if b.len() < room { b.len() } else { room }
+    let i: u64 = 0u64
+    while i < n {
+        buf[at + i] = b[i]
+        i = i + 1u64
+    }
+    b.len()
+}
+
+fn copy_bytes_into(mut buf: [u8], at: u64, src: [u8]) -> u64 {
+    let room: u64 = if buf.len() > at { buf.len() - at } else { 0u64 }
+    let n: u64 = if src.len() < room { src.len() } else { room }
+    let i: u64 = 0u64
+    while i < n {
+        buf[at + i] = src[i]
+        i = i + 1u64
+    }
+    src.len()
+}
+
+@export("fondasi_handle")
+pub fn handle(env: [u8], req: [u8], image: [u8], mut resp: [u8], mut imgout: [u8]) -> i64 {
+    provide { CfHost, std.sys.MemFs(), std.sys.Stdio.Null, fondasi_blood.Shim.Bsql(true), CfClockLive, CfRandomLive, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let code: i32 = 0
+        let resp_len: i32 = 0
+        let img_len: i32 = 0
+        if fondasi_blood.Shim.import_image(image) != 0 {
+            code = -1
+        } else if !fondasi_blood.init_db("/cfdb") {
+            code = -2
+        } else {
+            let cfg: fondasi_blood.Config = cf_config(bytes_str(env))
+            let (method, path, headers, body): (http.Method, str, str, str) = parse_req(bytes_str(req))
+            let transport: fondasi_blood.WriteTransport = fondasi_blood.WriteTransport.Direct("/cfdb".clone())
+            defer fondasi_blood.release_write_transport(move transport)
+            provide { fondasi_blood.FondasiAppTest(cfg, transport) } {
+                let res: http.Response = http.call(method, path, headers, body)
+                let head: str = "${res.status}\n${res.content_type}\n${res.headers}\n---BODY---\n"
+                let n1: u64 = copy_str_into(mut resp, 0u64, head)
+                let n2: u64 = match res.body {
+                    .Text(s) => copy_str_into(mut resp, n1, s),
+                    .Bytes(b) => copy_bytes_into(mut resp, n1, b.view_of()),
+                    _ => 0u64,
+                }
+                resp_len = (n1 + n2).to_i32()
+                if n1 + n2 > resp.len() {
+                    code = -4
+                }
+            }
+            if code == 0 {
+                let ilen: i32 = fondasi_blood.Shim.export_image(mut imgout)
+                if ilen < 0 || ilen.to_u64() > imgout.len() {
+                    code = -5
+                } else {
+                    img_len = ilen
+                }
+            }
+        }
+        if code != 0 { code.to_i64() } else { img_len.to_i64() * 4294967296i64 + resp_len.to_i64() }
+    }
+}
 
 pub fn main() -> u8 {
     1u8

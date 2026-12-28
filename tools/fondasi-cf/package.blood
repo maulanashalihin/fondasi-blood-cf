@@ -5,6 +5,12 @@ Package {
     version: "0.1.0"
     entry: "fondasi_cf.main"
     src: "src"
+    ffi: Ffi {
+        symbols: ["cf_random_fill", "cf_now_ns", "fondasi_handle"]
+        common: Link {
+            ld_flags: ["--allow-undefined"]
+        }
+    }
     deps: [
         Dep { name: "fondasi_blood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

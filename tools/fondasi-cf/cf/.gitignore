@@ -1,0 +1,3 @@
+src/app.wasm
+.wrangler/
+node_modules/

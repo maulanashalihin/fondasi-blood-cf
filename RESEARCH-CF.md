@@ -175,3 +175,24 @@ Status vs goal: (1) probe deployed and answering — done;
   channel+actor. Step 1 (no behavior change): extracted
   execute_write_job + send_write_reply from writer_actor;
   blood test still 74/74.
+- 2026-12-28 transport: `WriteTransport` enum (Channel(Sink) |
+  Direct(path)) replaces the raw Sink<WriteJob> parameter type
+  across handlers/helpers/layers (variable name wsink kept).
+  `submit_via` returns the same Result shape as Sink.send:
+  Channel passes through to the group-commit writer (native
+  unchanged), Direct executes the job synchronously
+  (begin/execute/commit + reply) for CF. Helpers take the
+  transport by move; handler call sites duplicate() it per job
+  (Sink.share / path clone). FondasiAppTest/FondasiWorker take
+  WriteTransport; tests wrap their sinks in .Channel(...) via a
+  named transport + release_write_transport defer. blood check
+  ok, blood test 74/74, native smoke unchanged.
+- 2026-12-28 cf entry v2: fondasi_handle rewritten fork-free
+  (Direct transport, no scope/fork/join, debug exports removed).
+  Wasm imports are exactly env.cf_now_ns + env.cf_random_fill;
+  gzip ~2.3MB. Local harness cf/local-test.mjs (Bun) passes:
+  GET /health, GET+POST /register (303 + session cookie),
+  GET /todos, POST /todos, todo listed, image exported (90KB),
+  and todos survive a fresh instance fed only the exported
+  image. One parser fix along the way: join_headers skips empty
+  lines (headerless requests 400'd in http.call).
