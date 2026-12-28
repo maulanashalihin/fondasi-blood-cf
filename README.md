@@ -149,6 +149,26 @@ Config comes from wrangler `[vars]` / secrets, passed per request:
 | `APP_ENV` | `prod` in `wrangler.toml` (CSRF + Secure cookies on) |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | leave empty in v1 (see limits) |
 
+### Deploy via prompts (agent-driven)
+
+Two ready-made prompts in [`prompts/`](prompts/) drive the same
+steps with an AI agent (e.g. OpenCode, Claude Code) — reference the
+file in your agent chat and answer its questions:
+
+- **First deploy:** `@prompts/deploy-cloudflare.md` — fill the
+  placeholders once (`WORKER` name from `wrangler.toml`,
+  `CLOUDFLARE_ACCOUNT_ID` via env only — never committed,
+  optional `BASE_URL`). The agent verifies locally (check, tests,
+  coverage, `cf/build.sh`, local harness), deploys with wrangler,
+  then verifies the live URL end-to-end, stopping at the first
+  red check.
+- **Routine update:** `@prompts/update-cloudflare.md` — no
+  placeholders. Same local verification, deploy, live check that
+  existing accounts/data still work, and `wrangler rollback`
+  instructions if anything is red.
+
+The manual steps above are exactly what these prompts automate.
+
 ## Repository layout
 
 Blood workspace (`workspace.blood`) with two members:
