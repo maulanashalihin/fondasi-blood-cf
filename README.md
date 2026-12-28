@@ -79,6 +79,36 @@ Consequences:
   test suite uses file mode (`Shim.Bsql(false)`) on MemFs/real
   temp files.
 
+## Backup & download database
+
+The live database is the Durable Object's SQLite storage. Download
+a portable `.sqlite` copy any time (this does not wake the object
+or interrupt traffic):
+
+```sh
+cf durable-objects export --worker fondasi-blood --class FondasiDb --name app \
+  --output ~/backups/fondasi-blood-$(date +%Y%m%d-%H%M).sqlite
+
+sqlite3 <downloaded-file> "PRAGMA integrity_check;"   # must print: ok
+sqlite3 <downloaded-file> "SELECT 'users', COUNT(*) FROM users UNION ALL SELECT 'todos', COUNT(*) FROM todos;"
+```
+
+Notes:
+
+- Default export is the latest cold-storage state and can lag
+  recent writes slightly; pass `--timestamp <time>` or
+  `--bookmark <bookmark>` for an earlier point-in-time state
+  (the command prints the exported bookmark).
+- The file contains password hashes and session token hashes —
+  treat it like a credential: keep it **outside the repo**,
+  `chmod 600`, never commit it.
+- Agent-driven alternative: reference
+  [`prompts/download-db.md`](prompts/download-db.md) from your AI
+  agent — it runs the same export plus verification checks.
+- Restore is a separate, deliberate procedure (temporary import
+  route + re-deploy); in-place point-in-time recovery via
+  bookmarks (30 days) is the simpler in-Cloudflare alternative.
+
 ## Features
 
 - Auth: register / login / logout, argon2id passwords, remember-me
