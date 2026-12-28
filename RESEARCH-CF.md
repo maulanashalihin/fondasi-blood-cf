@@ -61,3 +61,13 @@ then `blood pkg lock`.
   (version 7f77b4b1-9f10-4537-a295-ab8b3e3102b0) and verified
   live: three GET /counter -> count 1, 2, 3, imgBytes 8192.
   No JSPI needed: JS awaits storage, then calls wasm synchronously.
+- 2026-12-28 probe (argon2id): `@export("bsqlite_argon2id")` runs
+  std.crypto.argon2id at fondasi's exact params (m=65536, t=3, p=1,
+  src/auth/password.blood). Local wasm under Bun: rc=32 in 128ms.
+  Deployed GET /argon on this account: HTTP 200, hash16
+  44154481d182b1be identical to local, wall 0.26-0.42s per curl.
+  Both Date.now() and performance.now() read 0 delta inside the
+  isolate during a request, so in-isolate timing is unmeasurable
+  that way; no CPU-limit error on THIS account (plan limits not
+  verified — do not generalize to the free plan). After redeploys
+  GET /counter continued at count=4: DO storage survives deploys.

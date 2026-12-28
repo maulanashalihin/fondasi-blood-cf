@@ -97,6 +97,33 @@ export default {
     if (url.pathname === "/health") {
       return new Response("ok\n");
     }
+    if (url.pathname === "/argon") {
+      const t1 = performance.now();
+      try {
+        const instance = await getInstance();
+        const ex = instance.exports;
+        const pw = new TextEncoder().encode("password123");
+        const salt = new TextEncoder().encode("0123456789abcdef");
+        const pwPtr = ex.blood_alloc(pw.byteLength, 16) >>> 0;
+        const saltPtr = ex.blood_alloc(salt.byteLength, 16) >>> 0;
+        const outPtr = ex.blood_alloc(32, 16) >>> 0;
+        new Uint8Array(ex.memory.buffer, pwPtr, pw.byteLength).set(pw);
+        new Uint8Array(ex.memory.buffer, saltPtr, salt.byteLength).set(salt);
+        const rc = ex.bsqlite_argon2id(
+          pwPtr, pw.byteLength, saltPtr, salt.byteLength, outPtr, 32,
+        );
+        const hex = [...new Uint8Array(ex.memory.buffer, outPtr, 32)]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        ex.blood_free(pwPtr, pw.byteLength);
+        ex.blood_free(saltPtr, salt.byteLength);
+        ex.blood_free(outPtr, 32);
+        return json({ rc, hash16: hex.slice(0, 16), ms: Math.round(performance.now() - t1) });
+      } catch (e) {
+        instancePromise = null;
+        return json({ error: String(e), ms: Date.now() - t1 }, 500);
+      }
+    }
     if (url.pathname === "/counter") {
       const stub = env.COUNTER.get(env.COUNTER.idFromName("counter"));
       return stub.fetch(request);
