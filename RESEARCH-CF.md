@@ -221,3 +221,8 @@ Status vs goal: (1) probe deployed and answering — done;
 - 2026-12-28 docs: README.md and AGENTS.md rewritten for this
   repo (dual-target architecture, CF deploy/runbook, entry rules
   incl. the no-fork trap, current limits); pushed to cf main.
+- 2026-12-28 docs v3: README/AGENTS rewritten CF-only (no
+  dual-target framing; develop = build.sh + harness + wrangler
+  dev, deploy = wrangler). prompts/ systemd guides replaced by
+  deploy-cloudflare.md + update-cloudflare.md (wrangler deploy,
+  DO migration v1, live verification, wrangler rollback).
