@@ -297,13 +297,85 @@ pub fn writer_actor(path: str, wjobs: std.sync.Channel<WriteJob>) -> () needs { 
     }
 }
 
+
+/// How a `*_via` helper reaches the writer. Native/production and
+/// tests use Channel (group-commit writer actor on a forked task);
+/// the Cloudflare entry uses Direct because Blood wasm tasks do
+/// not schedule a forked channel worker from a plain export
+/// (see RESEARCH-CF.md) — jobs then execute synchronously on the
+/// caller's stack, one transaction per job, reply included.
+pub enum WriteTransport {
+    Channel(std.sync.Sink<WriteJob>),
+    Direct(str),
+}
+
+/// Consume a WriteTransport (releases the inner sink for Channel).
+pub fn release_write_transport(move t: WriteTransport) {
+    match t {
+        .Channel(sink) => sink.release(),
+        .Direct(_) => (),
+    }
+}
+
+/// Per-call copy for handler code that submits several jobs per
+/// request: Channel clones share the sink; Direct clones the path.
+fn WriteTransport.duplicate(wsink: WriteTransport) -> WriteTransport {
+    match wsink {
+        .Channel(sink) => WriteTransport.Channel(std.sync.Sink.share(sink)),
+        .Direct(path) => WriteTransport.Direct(path.clone()),
+    }
+}
+
+fn default_write_outcome(job: WriteJob) -> WriteOutcome {
+    match job {
+        .CreateUser { .. } => WriteOutcome.User(Option.None),
+        .CreateTodo { .. } => WriteOutcome.Todo(Option.None),
+        .CreateNote { .. } => WriteOutcome.Note(Option.None),
+        .CreateApiToken { .. } => WriteOutcome.TokId(Option.None),
+        .ConsumeDeviceKey { .. } => WriteOutcome.Key(Option.None),
+        _ => WriteOutcome.Done(false),
+    }
+}
+
+/// Synchronous counterpart of the writer actor for one job:
+/// begin -> execute -> commit, outcome only counts when committed
+/// (the actor's reply semantics for a batch of one).
+pub fn submit_write_direct(path: str, job: WriteJob) -> WriteOutcome needs { Shim } {
+    if Shim.begin(path) != 0 {
+        return default_write_outcome(job)
+    }
+    let outcome: WriteOutcome = execute_write_job(path, job)
+    if Shim.commit(path) == 0 {
+        outcome
+    } else {
+        let _ = Shim.rollback(path)
+        default_write_outcome(job)
+    }
+}
+
+fn submit_via(move wsink: WriteTransport, move job: WriteJob) -> std.Result<(), std.sync.SendError<WriteJob>> needs { Shim } {
+    match wsink {
+        .Channel(sink) => {
+            let r: std.Result<(), std.sync.SendError<WriteJob>> = sink.send(job)
+            sink.release()
+            r
+        },
+        .Direct(path) => {
+            let outcome: WriteOutcome = submit_write_direct(path, job)
+            send_write_reply(job, .Some(outcome))
+            consume_write_reply(move job)
+            .Ok(())
+        },
+    }
+}
+
 // Send-side helpers used by handlers. Each enqueues one job and waits for
 // the writer's post-commit reply; channel failure maps to None/false.
 
-pub fn create_user_via(wsink: std.sync.Sink<WriteJob>, email: str, pass_hash: str, name: str, created_at: i64, google_id: str, email_verified_at: i64) -> Option<User> {
+pub fn create_user_via(move wsink: WriteTransport, email: str, pass_hash: str, name: str, created_at: i64, google_id: str, email_verified_at: i64) -> Option<User> needs { Shim } {
     let reply: std.sync.Channel<Option<User>> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<Option<User>> = reply.sink()
-    match wsink.send(WriteJob.CreateUser { email: email.clone(), pass_hash: pass_hash.clone(), name: name.clone(), google_id: google_id.clone(), email_verified_at, created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateUser { email: email.clone(), pass_hash: pass_hash.clone(), name: name.clone(), google_id: google_id.clone(), email_verified_at, created_at, reply: rq }) {
         .Ok(()) => {
             let out: Option<User> = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -325,10 +397,10 @@ pub fn create_user_via(wsink: std.sync.Sink<WriteJob>, email: str, pass_hash: st
     }
 }
 
-pub fn create_session_via(wsink: std.sync.Sink<WriteJob>, token_hash: str, user_id: i64, created_at: i64, expires_at: i64) -> bool {
+pub fn create_session_via(move wsink: WriteTransport, token_hash: str, user_id: i64, created_at: i64, expires_at: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.CreateSession { token_hash: token_hash.clone(), user_id, created_at, expires_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateSession { token_hash: token_hash.clone(), user_id, created_at, expires_at, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -350,10 +422,10 @@ pub fn create_session_via(wsink: std.sync.Sink<WriteJob>, token_hash: str, user_
     }
 }
 
-pub fn delete_session_via(wsink: std.sync.Sink<WriteJob>, token_hash: str) -> bool {
+pub fn delete_session_via(move wsink: WriteTransport, token_hash: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DeleteSession { token_hash: token_hash.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.DeleteSession { token_hash: token_hash.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -375,10 +447,10 @@ pub fn delete_session_via(wsink: std.sync.Sink<WriteJob>, token_hash: str) -> bo
     }
 }
 
-pub fn create_todo_via(wsink: std.sync.Sink<WriteJob>, title: str, user_id: i64, created_at: i64) -> Option<Todo> {
+pub fn create_todo_via(move wsink: WriteTransport, title: str, user_id: i64, created_at: i64) -> Option<Todo> needs { Shim } {
     let reply: std.sync.Channel<Option<Todo>> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<Option<Todo>> = reply.sink()
-    match wsink.send(WriteJob.CreateTodo { title: title.clone(), user_id, created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateTodo { title: title.clone(), user_id, created_at, reply: rq }) {
         .Ok(()) => {
             let out: Option<Todo> = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -400,10 +472,10 @@ pub fn create_todo_via(wsink: std.sync.Sink<WriteJob>, title: str, user_id: i64,
     }
 }
 
-pub fn set_todo_done_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, done: i64) -> bool {
+pub fn set_todo_done_via(move wsink: WriteTransport, id: i64, user_id: i64, done: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.SetTodoDone { id, user_id, done, reply: rq }) {
+    match submit_via(wsink, WriteJob.SetTodoDone { id, user_id, done, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -425,10 +497,10 @@ pub fn set_todo_done_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, 
     }
 }
 
-pub fn delete_todo_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64) -> bool {
+pub fn delete_todo_via(move wsink: WriteTransport, id: i64, user_id: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DeleteTodo { id, user_id, reply: rq }) {
+    match submit_via(wsink, WriteJob.DeleteTodo { id, user_id, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -452,10 +524,10 @@ pub fn delete_todo_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64) ->
 
 /// Link a Google identity to an existing password account (only
 /// while still unlinked — the UPDATE is conditional on google_id='').
-pub fn link_google_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, google_id: str) -> bool {
+pub fn link_google_via(move wsink: WriteTransport, user_id: i64, google_id: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.LinkGoogle { user_id, google_id: google_id.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.LinkGoogle { user_id, google_id: google_id.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -477,10 +549,10 @@ pub fn link_google_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, google_id: 
     }
 }
 
-pub fn update_user_name_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, name: str) -> bool {
+pub fn update_user_name_via(move wsink: WriteTransport, user_id: i64, name: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.UpdateUserName { user_id, name: name.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.UpdateUserName { user_id, name: name.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -502,10 +574,10 @@ pub fn update_user_name_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, name: 
     }
 }
 
-pub fn update_user_password_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, pass_hash: str) -> bool {
+pub fn update_user_password_via(move wsink: WriteTransport, user_id: i64, pass_hash: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.UpdateUserPassword { user_id, pass_hash: pass_hash.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.UpdateUserPassword { user_id, pass_hash: pass_hash.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -527,10 +599,10 @@ pub fn update_user_password_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, pa
     }
 }
 
-pub fn delete_other_sessions_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, except_hash: str) -> bool {
+pub fn delete_other_sessions_via(move wsink: WriteTransport, user_id: i64, except_hash: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DeleteOtherSessions { user_id, except_hash: except_hash.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.DeleteOtherSessions { user_id, except_hash: except_hash.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -552,10 +624,10 @@ pub fn delete_other_sessions_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, e
     }
 }
 
-pub fn set_todo_title_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, title: str) -> bool {
+pub fn set_todo_title_via(move wsink: WriteTransport, id: i64, user_id: i64, title: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.SetTodoTitle { id, user_id, title: title.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.SetTodoTitle { id, user_id, title: title.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -577,10 +649,10 @@ pub fn set_todo_title_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64,
     }
 }
 
-pub fn create_note_via(wsink: std.sync.Sink<WriteJob>, title: str, body: str, user_id: i64, created_at: i64) -> Option<Note> {
+pub fn create_note_via(move wsink: WriteTransport, title: str, body: str, user_id: i64, created_at: i64) -> Option<Note> needs { Shim } {
     let reply: std.sync.Channel<Option<Note>> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<Option<Note>> = reply.sink()
-    match wsink.send(WriteJob.CreateNote { title: title.clone(), body: body.clone(), user_id, created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateNote { title: title.clone(), body: body.clone(), user_id, created_at, reply: rq }) {
         .Ok(()) => {
             let out: Option<Note> = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -602,10 +674,10 @@ pub fn create_note_via(wsink: std.sync.Sink<WriteJob>, title: str, body: str, us
     }
 }
 
-pub fn update_note_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, title: str, body: str) -> bool {
+pub fn update_note_via(move wsink: WriteTransport, id: i64, user_id: i64, title: str, body: str) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.UpdateNote { id, user_id, title: title.clone(), body: body.clone(), reply: rq }) {
+    match submit_via(wsink, WriteJob.UpdateNote { id, user_id, title: title.clone(), body: body.clone(), reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -627,10 +699,10 @@ pub fn update_note_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, ti
     }
 }
 
-pub fn delete_note_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64) -> bool {
+pub fn delete_note_via(move wsink: WriteTransport, id: i64, user_id: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DeleteNote { id, user_id, reply: rq }) {
+    match submit_via(wsink, WriteJob.DeleteNote { id, user_id, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -652,10 +724,10 @@ pub fn delete_note_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64) ->
     }
 }
 
-pub fn create_api_token_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, name: str, hash: str, suffix: str, created_at: i64) -> Option<i64> {
+pub fn create_api_token_via(move wsink: WriteTransport, user_id: i64, name: str, hash: str, suffix: str, created_at: i64) -> Option<i64> needs { Shim } {
     let reply: std.sync.Channel<Option<i64>> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<Option<i64>> = reply.sink()
-    match wsink.send(WriteJob.CreateApiToken { user_id, name: name.clone(), hash: hash.clone(), suffix: suffix.clone(), created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateApiToken { user_id, name: name.clone(), hash: hash.clone(), suffix: suffix.clone(), created_at, reply: rq }) {
         .Ok(()) => {
             let out: Option<i64> = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -677,10 +749,10 @@ pub fn create_api_token_via(wsink: std.sync.Sink<WriteJob>, user_id: i64, name: 
     }
 }
 
-pub fn revoke_api_token_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i64, now: i64) -> bool {
+pub fn revoke_api_token_via(move wsink: WriteTransport, id: i64, user_id: i64, now: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.RevokeApiToken { id, user_id, now, reply: rq }) {
+    match submit_via(wsink, WriteJob.RevokeApiToken { id, user_id, now, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -702,10 +774,10 @@ pub fn revoke_api_token_via(wsink: std.sync.Sink<WriteJob>, id: i64, user_id: i6
     }
 }
 
-pub fn touch_api_token_via(wsink: std.sync.Sink<WriteJob>, id: i64, now: i64) -> bool {
+pub fn touch_api_token_via(move wsink: WriteTransport, id: i64, now: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.TouchApiToken { id, now, reply: rq }) {
+    match submit_via(wsink, WriteJob.TouchApiToken { id, now, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -727,10 +799,10 @@ pub fn touch_api_token_via(wsink: std.sync.Sink<WriteJob>, id: i64, now: i64) ->
     }
 }
 
-pub fn create_device_code_via(wsink: std.sync.Sink<WriteJob>, hash: str, user_code: str, client_name: str, client_ip: str, user_agent: str, expires_at: i64, created_at: i64) -> bool {
+pub fn create_device_code_via(move wsink: WriteTransport, hash: str, user_code: str, client_name: str, client_ip: str, user_agent: str, expires_at: i64, created_at: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.CreateDeviceCode { hash: hash.clone(), user_code: user_code.clone(), client_name: client_name.clone(), client_ip: client_ip.clone(), user_agent: user_agent.clone(), expires_at, created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.CreateDeviceCode { hash: hash.clone(), user_code: user_code.clone(), client_name: client_name.clone(), client_ip: client_ip.clone(), user_agent: user_agent.clone(), expires_at, created_at, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -752,10 +824,10 @@ pub fn create_device_code_via(wsink: std.sync.Sink<WriteJob>, hash: str, user_co
     }
 }
 
-pub fn approve_device_mint_via(wsink: std.sync.Sink<WriteJob>, device_id: i64, user_id: i64, token_name: str, token_hash: str, token_suffix: str, pending_key: str, now: i64, created_at: i64) -> bool {
+pub fn approve_device_mint_via(move wsink: WriteTransport, device_id: i64, user_id: i64, token_name: str, token_hash: str, token_suffix: str, pending_key: str, now: i64, created_at: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.ApproveDeviceMint { device_id, user_id, token_name: token_name.clone(), token_hash: token_hash.clone(), token_suffix: token_suffix.clone(), pending_key: pending_key.clone(), now, created_at, reply: rq }) {
+    match submit_via(wsink, WriteJob.ApproveDeviceMint { device_id, user_id, token_name: token_name.clone(), token_hash: token_hash.clone(), token_suffix: token_suffix.clone(), pending_key: pending_key.clone(), now, created_at, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -777,10 +849,10 @@ pub fn approve_device_mint_via(wsink: std.sync.Sink<WriteJob>, device_id: i64, u
     }
 }
 
-pub fn deny_device_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> bool {
+pub fn deny_device_via(move wsink: WriteTransport, id: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DenyDevice { id, reply: rq }) {
+    match submit_via(wsink, WriteJob.DenyDevice { id, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -802,10 +874,10 @@ pub fn deny_device_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> bool {
     }
 }
 
-pub fn mark_device_polled_via(wsink: std.sync.Sink<WriteJob>, id: i64, now: i64) -> bool {
+pub fn mark_device_polled_via(move wsink: WriteTransport, id: i64, now: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.MarkDevicePolled { id, now, reply: rq }) {
+    match submit_via(wsink, WriteJob.MarkDevicePolled { id, now, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -827,10 +899,10 @@ pub fn mark_device_polled_via(wsink: std.sync.Sink<WriteJob>, id: i64, now: i64)
     }
 }
 
-pub fn consume_device_key_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> Option<str> {
+pub fn consume_device_key_via(move wsink: WriteTransport, id: i64) -> Option<str> needs { Shim } {
     let reply: std.sync.Channel<Option<str>> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<Option<str>> = reply.sink()
-    match wsink.send(WriteJob.ConsumeDeviceKey { id, reply: rq }) {
+    match submit_via(wsink, WriteJob.ConsumeDeviceKey { id, reply: rq }) {
         .Ok(()) => {
             let out: Option<str> = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -852,10 +924,10 @@ pub fn consume_device_key_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> Option
     }
 }
 
-pub fn delete_device_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> bool {
+pub fn delete_device_via(move wsink: WriteTransport, id: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.DeleteDevice { id, reply: rq }) {
+    match submit_via(wsink, WriteJob.DeleteDevice { id, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -877,10 +949,10 @@ pub fn delete_device_via(wsink: std.sync.Sink<WriteJob>, id: i64) -> bool {
     }
 }
 
-pub fn purge_devices_via(wsink: std.sync.Sink<WriteJob>, now: i64) -> bool {
+pub fn purge_devices_via(move wsink: WriteTransport, now: i64) -> bool needs { Shim } {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let rq: std.sync.Sink<bool> = reply.sink()
-    match wsink.send(WriteJob.PurgeDevices { now, reply: rq }) {
+    match submit_via(wsink, WriteJob.PurgeDevices { now, reply: rq }) {
         .Ok(()) => {
             let out: bool = try { reply.recv()? } catch {
                 std.sync.ChannelClosed { .. } => {
@@ -919,80 +991,80 @@ test "writer failure survival and missing rows (db writer parity)" {
             let now: i64 = now_ms()
 
             // FK failures reply false/None instead of killing the actor.
-            assert !create_session_via(wsink, "hash-ghost", 9999i64, now, now + 1000i64)
-            assert create_todo_via(wsink, "ghost", 9999i64, now) is .None
-            assert create_note_via(wsink, "g", "b", 9999i64, now) is .None
-            assert create_api_token_via(wsink, 9999i64, "x", "hash-ghost-tok", "abcd", now) is .None
+            assert !create_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "hash-ghost", 9999i64, now, now + 1000i64)
+            assert create_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "ghost", 9999i64, now) is .None
+            assert create_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "g", "b", 9999i64, now) is .None
+            assert create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, "x", "hash-ghost-tok", "abcd", now) is .None
 
             // The batch survives: good jobs still land afterwards.
-            let user: Option<User> = create_user_via(wsink, "writer@t.id", "hash", "", now, "", 0i64)
+            let user: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "writer@t.id", "hash", "", now, "", 0i64)
             let uid: i64 = match user {
                 .Some(u) => u.id,
                 .None => 0i64,
             }
             assert uid > 0i64
 
-            assert !update_user_password_via(wsink, 9999i64, "newhash")
-            assert update_user_password_via(wsink, uid, "newhash")
+            assert !update_user_password_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, "newhash")
+            assert update_user_password_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), uid, "newhash")
             let found_user: Option<User> = try { find_user_by_email(db_path, "writer@t.id")? } catch { _ => .None }
             match found_user {
                 .Some(u) => assert u.pass_hash == "newhash",
                 .None => assert false,
             }
 
-            let todo: Option<Todo> = create_todo_via(wsink, "writer task", uid, now)
+            let todo: Option<Todo> = create_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "writer task", uid, now)
             let tid: i64 = match todo {
                 .Some(t) => t.id,
                 .None => 0i64,
             }
-            assert set_todo_done_via(wsink, tid, uid, 1i64)
+            assert set_todo_done_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), tid, uid, 1i64)
             let found_todo: Option<Todo> = try { find_todo(db_path, tid, uid)? } catch { _ => .None }
             match found_todo {
                 .Some(t) => assert t.done == 1i64,
                 .None => assert false,
             }
-            assert !set_todo_done_via(wsink, 9999i64, uid, 1i64)
-            assert !delete_todo_via(wsink, 9999i64, uid)
-            assert !delete_todo_via(wsink, tid, uid + 777i64)
+            assert !set_todo_done_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, uid, 1i64)
+            assert !delete_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, uid)
+            assert !delete_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), tid, uid + 777i64)
 
-            let note: Option<Note> = create_note_via(wsink, "writer note", "body", uid, now)
+            let note: Option<Note> = create_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "writer note", "body", uid, now)
             let nid: i64 = match note {
                 .Some(n) => n.id,
                 .None => 0i64,
             }
-            assert !update_note_via(wsink, nid, uid + 777i64, "t", "b")
-            assert !update_note_via(wsink, 9999i64, uid, "t", "b")
-            assert !delete_note_via(wsink, nid, uid + 777i64)
+            assert !update_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), nid, uid + 777i64, "t", "b")
+            assert !update_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, uid, "t", "b")
+            assert !delete_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), nid, uid + 777i64)
 
-            let tok_id: Option<i64> = create_api_token_via(wsink, uid, "writer tok", "hash-writer-tok", "wxyz", now)
+            let tok_id: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), uid, "writer tok", "hash-writer-tok", "wxyz", now)
             assert tok_id is .Some(_)
             // Touch is exec-ok even for 0 rows (Rust touch() -> Ok(())).
-            assert touch_api_token_via(wsink, 9999i64, now)
+            assert touch_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, now)
             let real_tok: i64 = match tok_id {
                 .Some(id) => id,
                 .None => 0i64,
             }
-            assert touch_api_token_via(wsink, real_tok, now)
+            assert touch_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), real_tok, now)
 
             // Mark-polled and delete-device are exec-ok for 0 rows too.
-            assert mark_device_polled_via(wsink, 9999i64, now)
-            assert delete_device_via(wsink, 9999i64)
-            assert consume_device_key_via(wsink, 9999i64) is .None
-            assert !deny_device_via(wsink, 9999i64)
-            assert !approve_device_mint_via(wsink, 9999i64, uid, "n", "th", "suff", "key", now, now)
+            assert mark_device_polled_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, now)
+            assert delete_device_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64)
+            assert consume_device_key_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64) is .None
+            assert !deny_device_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64)
+            assert !approve_device_mint_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, uid, "n", "th", "suff", "key", now, now)
 
             // Session create/delete round-trip + duplicate rejection.
-            assert create_session_via(wsink, "hash-del", uid, now, now + 3600000i64)
-            assert !create_session_via(wsink, "hash-del", uid, now, now + 3600000i64)
+            assert create_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "hash-del", uid, now, now + 3600000i64)
+            assert !create_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "hash-del", uid, now, now + 3600000i64)
             let sess_user: Option<User> = try { find_user_by_session(db_path, "hash-del")? } catch { _ => .None }
             assert sess_user is .Some(_)
-            assert delete_session_via(wsink, "hash-del")
+            assert delete_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "hash-del")
             let sess_gone: Option<User> = try { find_user_by_session(db_path, "hash-del")? } catch { _ => .None }
             assert sess_gone is .None
-            assert delete_session_via(wsink, "hash-del")
+            assert delete_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "hash-del")
 
             // Still alive after every failure above.
-            let later: Option<User> = create_user_via(wsink, "later@t.id", "hash", "", now, "", 0i64)
+            let later: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "later@t.id", "hash", "", now, "", 0i64)
             assert later is .Some(_)
             wjobs.close()
             std.tasks.Task.join_ok<()>(move wh)

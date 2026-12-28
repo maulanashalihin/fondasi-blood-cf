@@ -56,11 +56,12 @@ fn run_server(cfg: Config) -> u8 needs { http.HostLookup, std.sys.Net, std.sys.P
     let raw_wsink: std.sync.Sink<WriteJob> = wjobs.sink()
     let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_wsink)
     raw_wsink.release()
+    let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
     std.sys.Stdio.eprintln("fondasi-blood listening on http://127.0.0.1:${cfg.port}")
     // The SSE hub layer can fail to construct (IoError); handle it here
     // so the linear server/channel values are consumed on that path too.
     let code: u8 = try {
-        let inner: u8 = provide { http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 0u64, max_topics: 0u64, max_topics_per_conn: 0u64 }), FondasiWorker(cfg, wsink) } {
+        let inner: u8 = provide { http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 0u64, max_topics: 0u64, max_topics_per_conn: 0u64 }), FondasiWorker(cfg, transport) } {
             scope {
                 let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(cfg.db_path, wjobs) }
                 let wt = fork { pool.run() }
@@ -83,12 +84,14 @@ fn run_server(cfg: Config) -> u8 needs { http.HostLookup, std.sys.Net, std.sys.P
             }
         }
         wsink.release()
+        release_write_transport(move transport)
         std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         inner
     } catch {
         std.sys.IoError { .. } => {
             srv.close()
             wsink.release()
+            release_write_transport(move transport)
             std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
             1u8
         }

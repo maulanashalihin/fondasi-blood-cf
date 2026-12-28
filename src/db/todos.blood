@@ -105,15 +105,15 @@ test "db todos title update and owner scoping (db::todos parity)" {
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            let owner: Option<User> = create_user_via(wsink, "owner@t.id", "h", "", now_ms(), "", 0i64)
+            let owner: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "owner@t.id", "h", "", now_ms(), "", 0i64)
             assert owner is .Some(_)
-            let made: Option<Todo> = create_todo_via(wsink, "first title", 1i64, now_ms())
+            let made: Option<Todo> = create_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "first title", 1i64, now_ms())
             assert made is .Some(_)
             let tid: i64 = match made {
                 .Some(t) => t.id,
                 .None => 0i64,
             }
-            assert set_todo_title_via(wsink, tid, 1i64, "edited title")
+            assert set_todo_title_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), tid, 1i64, "edited title")
             let found: Option<Todo> = try { find_todo(db_path, tid, 1i64)? } catch { _ => .None }
             match found {
                 .Some(t) => assert t.title == "edited title",
@@ -122,7 +122,7 @@ test "db todos title update and owner scoping (db::todos parity)" {
             // Another owner's row is invisible (404 by construction).
             let alien: Option<Todo> = try { find_todo(db_path, tid, 2i64)? } catch { _ => .None }
             assert alien is .None
-            assert !set_todo_title_via(wsink, tid, 2i64, "hijacked")
+            assert !set_todo_title_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), tid, 2i64, "hijacked")
             wjobs.close()
             std.tasks.Task.join_ok<()>(move wh)
         }

@@ -9,7 +9,7 @@ namespace fondasi_blood
 const API_LIST_CAP: i64 = 100i64
 const API_MAX_BODY: u64 = 3145728u64
 
-fn api_user(cfg: Config, wsink: std.sync.Sink<WriteJob>, req: http.Request) -> Result<i64, http.Response> needs { Shim, std.sys.Clock } fails { DbError } {
+fn api_user(cfg: Config, wsink: WriteTransport, req: http.Request) -> Result<i64, http.Response> needs { Shim, std.sys.Clock } fails { DbError } {
     let auth: str = match req.header("Authorization") {
         .Some(v) => trim_str(v.clone()),
         .None => "".clone(),
@@ -34,7 +34,7 @@ fn api_user(cfg: Config, wsink: std.sync.Sink<WriteJob>, req: http.Request) -> R
             // until the machine has been up an hour (caught by Linux CI).
             let now: i64 = now_ms()
             if t.last_used_at == 0i64 || now - t.last_used_at > 3600000i64 {
-                let _ = touch_api_token_via(wsink, t.id, now)
+                let _ = touch_api_token_via(wsink.duplicate(), t.id, now)
             }
             .Ok(t.user_id)
         }
@@ -120,7 +120,7 @@ pub fn note_json(n: Note) -> str {
     "{\"id\":${n.id},\"title\":\"${json_escape(n.title.clone())}\",\"body\":\"${json_escape(n.body.clone())}\"}"
 }
 
-pub fn api_todos_list_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_todos_list_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -136,7 +136,7 @@ pub fn api_todos_list_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req
     }
 }
 
-pub fn api_todo_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_todo_create_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -148,12 +148,12 @@ pub fn api_todo_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
                     if terr.len() > 0u64 {
                         return json_err_response(422u16, terr)
                     }
-                    match create_todo_via(wsink, title.clone(), uid, now_ms()) {
+                    match create_todo_via(wsink.duplicate(), title.clone(), uid, now_ms()) {
                         .None => json_err_response(500u16, "todo create failed"),
                         .Some(made) => {
                             match done_of(fields) {
                                 .Some(d) => {
-                                    let _ = set_todo_done_via(wsink, made.id, uid, if d { 1i64 } else { 0i64 })
+                                    let _ = set_todo_done_via(wsink.duplicate(), made.id, uid, if d { 1i64 } else { 0i64 })
                                 }
                                 .None => {}
                             }
@@ -169,7 +169,7 @@ pub fn api_todo_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_todo_get_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_todo_get_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -185,7 +185,7 @@ pub fn api_todo_get_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
     }
 }
 
-pub fn api_todo_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_todo_update_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -211,11 +211,11 @@ pub fn api_todo_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
                                 return json_err_response(422u16, terr)
                             }
                             if has_title {
-                                let _ = set_todo_title_via(wsink, cur.id, uid, new_title.clone())
+                                let _ = set_todo_title_via(wsink.duplicate(), cur.id, uid, new_title.clone())
                             }
                             match new_done {
                                 .Some(d) => {
-                                    let _ = set_todo_done_via(wsink, cur.id, uid, if d { 1i64 } else { 0i64 })
+                                    let _ = set_todo_done_via(wsink.duplicate(), cur.id, uid, if d { 1i64 } else { 0i64 })
                                 }
                                 .None => {}
                             }
@@ -231,7 +231,7 @@ pub fn api_todo_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_todo_delete_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_todo_delete_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -241,7 +241,7 @@ pub fn api_todo_delete_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
             }
             match found {
                 .Some(row) => {
-                    let _ = delete_todo_via(wsink, row.id, uid)
+                    let _ = delete_todo_via(wsink.duplicate(), row.id, uid)
                     json_response(200u16, "{\"success\":true,\"deleted\":true,\"id\":${row.id}}")
                 }
                 .None => json_err_response(404u16, "todo not found"),
@@ -250,7 +250,7 @@ pub fn api_todo_delete_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_notes_list_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_notes_list_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -267,7 +267,7 @@ pub fn api_notes_list_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req
     }
 }
 
-pub fn api_note_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_note_create_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -280,7 +280,7 @@ pub fn api_note_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
                     if terr.len() > 0u64 || berr.len() > 0u64 {
                         return json_err_response(422u16, first_err_of(terr, berr))
                     }
-                    match create_note_via(wsink, title.clone(), body.clone(), uid, now_ms()) {
+                    match create_note_via(wsink.duplicate(), title.clone(), body.clone(), uid, now_ms()) {
                         .None => json_err_response(500u16, "note create failed"),
                         .Some(made) => {
                             match find_note(cfg.db_path, made.id, uid)? {
@@ -295,7 +295,7 @@ pub fn api_note_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_note_get_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_note_get_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -311,7 +311,7 @@ pub fn api_note_get_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
     }
 }
 
-pub fn api_note_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_note_update_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -334,7 +334,7 @@ pub fn api_note_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
                             if terr.len() > 0u64 || berr.len() > 0u64 {
                                 return json_err_response(422u16, first_err_of(terr, berr))
                             }
-                            let _ = update_note_via(wsink, cur.id, uid, title.clone(), body.clone())
+                            let _ = update_note_via(wsink.duplicate(), cur.id, uid, title.clone(), body.clone())
                             match find_note(cfg.db_path, cur.id, uid)? {
                                 .Some(row) => json_response(200u16, "{\"success\":true,\"note\":${note_json(row)}}"),
                                 .None => json_err_response(404u16, "note not found"),
@@ -347,7 +347,7 @@ pub fn api_note_update_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_note_delete_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_note_delete_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match api_user(cfg, wsink, req)? {
         .Err(r) => r,
         .Ok(uid) => {
@@ -357,7 +357,7 @@ pub fn api_note_delete_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
             }
             match found {
                 .Some(row) => {
-                    let _ = delete_note_via(wsink, row.id, uid)
+                    let _ = delete_note_via(wsink.duplicate(), row.id, uid)
                     json_response(200u16, "{\"success\":true,\"deleted\":true,\"id\":${row.id}}")
                 }
                 .None => json_err_response(404u16, "note not found"),

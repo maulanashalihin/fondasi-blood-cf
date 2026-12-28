@@ -142,7 +142,7 @@ fn google_fetch_profile(userinfo_url: str, access_token: str) -> Option<GooglePr
 /// Find by google_id, link by email, else create a verified user
 /// (empty pass_hash: OAuth-only until a password reset sets one).
 /// Any failure is None -> the caller renders the generic fail path.
-fn google_find_or_create(db_path: str, wsink: std.sync.Sink<WriteJob>, profile: GoogleProfile) -> Option<i64> needs { Shim, std.sys.Clock } fails { DbError } {
+fn google_find_or_create(db_path: str, wsink: WriteTransport, profile: GoogleProfile) -> Option<i64> needs { Shim, std.sys.Clock } fails { DbError } {
     match find_user_by_google_id(db_path.clone(), profile.id.clone())? {
         .Some(u) => return .Some(u.id),
         .None => {}
@@ -155,7 +155,7 @@ fn google_find_or_create(db_path: str, wsink: std.sync.Sink<WriteJob>, profile: 
                 }
                 return .Some(u.id)
             }
-            if link_google_via(wsink, u.id, profile.id.clone()) {
+            if link_google_via(wsink.duplicate(), u.id, profile.id.clone()) {
                 return .Some(u.id)
             }
             return .None
@@ -163,13 +163,13 @@ fn google_find_or_create(db_path: str, wsink: std.sync.Sink<WriteJob>, profile: 
         .None => {}
     }
     let now: i64 = now_ms()
-    match create_user_via(wsink, profile.email.clone(), "".clone(), profile.name.clone(), now, profile.id.clone(), now) {
+    match create_user_via(wsink.duplicate(), profile.email.clone(), "".clone(), profile.name.clone(), now, profile.id.clone(), now) {
         .Some(u) => .Some(u.id),
         .None => .None,
     }
 }
 
-pub fn google_callback_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random, http.Client } fails { DbError } {
+pub fn google_callback_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random, http.Client } fails { DbError } {
     let stored: str = match req.header("Cookie") {
         .Some(h) => http.Cookie.get(h, "oauth_state") ?? "",
         .None => "",

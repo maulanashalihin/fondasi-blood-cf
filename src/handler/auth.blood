@@ -128,7 +128,7 @@ pub fn register_page_route(cfg: Config, mut req: http.Request) -> http.Response 
     }
 }
 
-pub fn login_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn login_submit(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     let email: str = form_field(pairs, "email")
     let password: str = form_field(pairs, "password")
     let remember: str = form_field(pairs, "remember")
@@ -168,7 +168,7 @@ pub fn login_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.R
     }
 }
 
-pub fn register_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn register_submit(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     let email: str = form_field(pairs, "email")
     let password: str = form_field(pairs, "password")
     let next_raw: str = form_field(pairs, "next")
@@ -182,7 +182,7 @@ pub fn register_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: htt
         .None => server_error(),
         .Some(pass_hash) => {
             let name: str = truncate_chars(trim_str(form_field(pairs, "name")), 60u64)
-            match create_user_via(wsink, email.clone(), pass_hash, name, now_ms(), "", 0i64) {
+            match create_user_via(wsink.duplicate(), email.clone(), pass_hash, name, now_ms(), "", 0i64) {
                 .Some(user) => {
                     match start_session(wsink, user.id, SESSION_TTL_SECS) {
                         .Some(token) => {
@@ -205,12 +205,12 @@ pub fn register_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: htt
     }
 }
 
-pub fn logout_submit(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response {
+pub fn logout_submit(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim } {
     match req.header("Cookie") {
         .Some(header) => {
             match http.Cookie.get(header, SESSION_COOKIE) {
                 .Some(token) => {
-                    let _ = delete_session_via(wsink, hash_token(token))
+                    let _ = delete_session_via(wsink.duplicate(), hash_token(token))
                 },
                 .None => {}
             }

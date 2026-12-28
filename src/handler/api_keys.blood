@@ -50,7 +50,7 @@ pub fn api_keys_page_route(cfg: Config, mut req: http.Request) -> http.Response 
     }
 }
 
-pub fn api_keys_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_keys_create_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login?next=/settings/api-keys"),
         .Some(user) => {
@@ -63,7 +63,7 @@ pub fn api_keys_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
                 .Some(raw) => {
                     let hash: str = hash_token(raw.clone())
                     let suffix: str = token_suffix_of(raw.clone())
-                    match create_api_token_via(wsink, user.id, name, hash, suffix, now_ms()) {
+                    match create_api_token_via(wsink.duplicate(), user.id, name, hash, suffix, now_ms()) {
                         .Some(_) => {
                             let tokens: Vec<ApiToken> = list_tokens(cfg.db_path, user.id)?
                             render_api_keys(cfg, req, user, tokens, .Some(raw), .None)
@@ -79,13 +79,13 @@ pub fn api_keys_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut re
     }
 }
 
-pub fn api_keys_revoke_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn api_keys_revoke_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login?next=/settings/api-keys"),
         .Some(user) => {
             match parse_param_id(req) {
                 .Some(id) => {
-                    let _ = revoke_api_token_via(wsink, id, user.id, now_ms())
+                    let _ = revoke_api_token_via(wsink.duplicate(), id, user.id, now_ms())
                 }
                 .None => {}
             }

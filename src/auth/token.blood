@@ -37,10 +37,10 @@ pub fn current_user(path: str, req: http.Request) -> Option<User> needs { Shim, 
 /// (via the group-commit writer) and return the raw cookie token.
 /// The caller sets the cookie (Max-Age = the same TTL); only the
 /// token's hash touches the database.
-pub fn start_session(wsink: std.sync.Sink<WriteJob>, user_id: i64, ttl_secs: i64) -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+pub fn start_session(wsink: WriteTransport, user_id: i64, ttl_secs: i64) -> Option<str> needs { Shim, std.sys.Random, std.sys.Clock } {
     let .Some(token) = gen_token() else { return .None }
     let now: i64 = now_ms()
-    if create_session_via(wsink, hash_token(token.clone()), user_id, now, now + ttl_secs * 1000i64) {
+    if create_session_via(wsink.duplicate(), hash_token(token.clone()), user_id, now, now + ttl_secs * 1000i64) {
         .Some(token)
     } else {
         .None

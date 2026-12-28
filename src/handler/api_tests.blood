@@ -14,10 +14,12 @@ test "json api todos lifecycle (json_api_list_and_mutations parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=api@t.id&password=password123")
                 assert reg.status == 303u16
 
@@ -33,7 +35,7 @@ test "json api todos lifecycle (json_api_list_and_mutations parity)" {
 
                 // Mint a token directly (hash only is stored).
                 let raw_key: str = "fondasi_testtoken1234567890abcdef"
-                let made_id: Option<i64> = create_api_token_via(wsink, 1i64, "test", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
+                let made_id: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 1i64, "test", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
                 assert made_id is .Some(_)
                 let auth_h: str = bearer_headers(raw_key.clone())
 
@@ -111,14 +113,16 @@ test "json api notes lifecycle (json_api_mutations parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=notes@t.id&password=password123")
                 assert reg.status == 303u16
                 let raw_key: str = "fondasi_notestoken1234567890abc"
-                let made_id: Option<i64> = create_api_token_via(wsink, 1i64, "test", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
+                let made_id: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 1i64, "test", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
                 assert made_id is .Some(_)
                 let auth_h: str = bearer_headers(raw_key.clone())
 
@@ -158,10 +162,12 @@ test "format=json surface gated by ENABLE_JSON_API (json_api parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=fmt@t.id&password=password123")
                 assert reg.status == 303u16
                 let token: str = match http.Cookie.get(header_or(reg, "Set-Cookie"), SESSION_COOKIE) {
@@ -174,7 +180,7 @@ test "format=json surface gated by ENABLE_JSON_API (json_api parity)" {
                 assert body_text(html_page).contains("<!doctype")
             }
             let json_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: db_path.clone(), base_url: "http://localhost:8082", env: "dev", workers: 4u64, started_at_ms: 0i64, bench_enabled: false, trust_proxy: false, enable_json_api: true, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(json_cfg, wsink) } {
+            provide { FondasiAppTest(json_cfg, transport) } {
                 let reg2: http.Response = http.call(http.Method.Post, "/register", "", "email=fmt2@t.id&password=password123")
                 assert reg2.status == 303u16
                 let token2: str = match http.Cookie.get(header_or(reg2, "Set-Cookie"), SESSION_COOKIE) {
@@ -211,19 +217,21 @@ test "api auth and body edges (v1_auth parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg1: http.Response = http.call(http.Method.Post, "/register", "", "email=one@api.id&password=password123")
                 assert reg1.status == 303u16
                 let reg2: http.Response = http.call(http.Method.Post, "/register", "", "email=two@api.id&password=password123")
                 assert reg2.status == 303u16
                 let raw1: str = "fondasi_edgeone1234567890abcdef"
                 let raw2: str = "fondasi_edgetwo1234567890abcdef"
-                let m1: Option<i64> = create_api_token_via(wsink, 1i64, "one", hash_token(raw1.clone()), token_suffix_of(raw1.clone()), now_ms())
+                let m1: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 1i64, "one", hash_token(raw1.clone()), token_suffix_of(raw1.clone()), now_ms())
                 assert m1 is .Some(_)
-                let m2: Option<i64> = create_api_token_via(wsink, 2i64, "two", hash_token(raw2.clone()), token_suffix_of(raw2.clone()), now_ms())
+                let m2: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 2i64, "two", hash_token(raw2.clone()), token_suffix_of(raw2.clone()), now_ms())
                 assert m2 is .Some(_)
                 let auth1: str = bearer_headers(raw1.clone())
                 let auth2: str = bearer_headers(raw2.clone())
@@ -321,14 +329,16 @@ test "api body limit, broken writer begin and register 500 (api/db parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=big@t.id&password=password123")
                 assert reg.status == 303u16
                 let raw_key: str = "fondasi_bigbody1234567890abcdef"
-                let made: Option<i64> = create_api_token_via(wsink, 1i64, "big", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
+                let made: Option<i64> = create_api_token_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 1i64, "big", hash_token(raw_key.clone()), token_suffix_of(raw_key.clone()), now_ms())
                 assert made is .Some(_)
                 let chunk: str = ""
                 let k: u64 = 0u64
@@ -365,12 +375,14 @@ test "api body limit, broken writer begin and register 500 (api/db parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor("/tmp/fondasi_blood_test_missing_dir_9f3/app.db", wjobs) }
-            let made: Option<User> = create_user_via(wsink, "x@t.id", "h", "", now_ms(), "", 0i64)
+            let made: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "x@t.id", "h", "", now_ms(), "", 0i64)
             assert made is .None
-            assert !create_session_via(wsink, "h", 1i64, now_ms(), now_ms() + 1000i64)
+            assert !create_session_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "h", 1i64, now_ms(), now_ms() + 1000i64)
             wjobs.close()
             std.tasks.Task.join_ok<()>(move wh)
         }

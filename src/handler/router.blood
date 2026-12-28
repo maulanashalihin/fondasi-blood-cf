@@ -68,7 +68,7 @@ fn rate_limited_body() -> http.Response {
     http.Response.text(429u16, "Too many attempts — try again in a minute.\n")
 }
 
-fn dispatch_worker(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { DbError } {
+fn dispatch_worker(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { DbError } {
     let is_post: bool = match req.method() {
         .Post => true,
         _ => false,
@@ -320,7 +320,7 @@ layer FondasiRoutes(cfg: Config): http.Exchange needs { http.SseHub } {
 }
 
 /// Production worker side: auth rate limit → dispatch → finish.
-layer FondasiWorker(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.WorkerHandler needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
+layer FondasiWorker(cfg: Config, wsink: WriteTransport): http.WorkerHandler needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
     let auth_window: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let auth_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
@@ -351,7 +351,7 @@ layer FondasiWorker(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.WorkerHan
 /// writes go to the provided writer sink exactly as in production
 /// when the test forks `writer_actor`, or direct Shim writes when the
 /// test provides a sink whose writer it forks itself — see handler/*_tests.blood).
-pub layer FondasiAppTest(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.App needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
+pub layer FondasiAppTest(cfg: Config, wsink: WriteTransport): http.App needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
     let auth_window: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let auth_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 

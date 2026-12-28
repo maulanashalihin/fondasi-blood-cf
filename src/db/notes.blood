@@ -100,15 +100,15 @@ test "db notes crud (db::notes parity)" {
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            let owner: Option<User> = create_user_via(wsink, "owner@t.id", "h", "", now_ms(), "", 0i64)
+            let owner: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "owner@t.id", "h", "", now_ms(), "", 0i64)
             assert owner is .Some(_)
-            let made: Option<Note> = create_note_via(wsink, "title one", "body one", 1i64, now_ms())
+            let made: Option<Note> = create_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "title one", "body one", 1i64, now_ms())
             assert made is .Some(_)
             let nid: i64 = match made.clone() {
                 .Some(n) => n.id,
                 .None => 0i64,
             }
-            let made2: Option<Note> = create_note_via(wsink, "title two", "", 1i64, now_ms())
+            let made2: Option<Note> = create_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "title two", "", 1i64, now_ms())
             assert made2 is .Some(_)
 
             let total: u64 = try { count_notes(db_path, 1i64)? } catch { _ => 0u64 }
@@ -118,7 +118,7 @@ test "db notes crud (db::notes parity)" {
             assert page.len() == 2u64
             assert page[0u64].title == "title two"
 
-            assert update_note_via(wsink, nid, 1i64, "title one!", "body edited")
+            assert update_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), nid, 1i64, "title one!", "body edited")
             let found: Option<Note> = try { find_note(db_path, nid, 1i64)? } catch { _ => .None }
             match found {
                 .Some(n) => assert n.title == "title one!" && n.body == "body edited",
@@ -127,7 +127,7 @@ test "db notes crud (db::notes parity)" {
             let alien: Option<Note> = try { find_note(db_path, nid, 2i64)? } catch { _ => .None }
             assert alien is .None
 
-            assert delete_note_via(wsink, nid, 1i64)
+            assert delete_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), nid, 1i64)
             let gone: Option<Note> = try { find_note(db_path, nid, 1i64)? } catch { _ => .None }
             assert gone is .None
             wjobs.close()

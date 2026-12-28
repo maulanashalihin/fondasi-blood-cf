@@ -122,7 +122,7 @@ pub fn device_page_route(cfg: Config, mut req: http.Request) -> http.Response ne
     }
 }
 
-pub fn device_approve_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn device_approve_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login?next=/device"),
         .Some(user) => {
@@ -141,7 +141,7 @@ pub fn device_approve_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req
                             let now: i64 = now_ms()
                             let hash: str = hash_token(raw.clone())
                             let suffix: str = token_suffix_of(raw.clone())
-                            let ok: bool = approve_device_mint_via(wsink, d.id, user.id, d.client_name.clone(), hash, suffix, raw, now, now)
+                            let ok: bool = approve_device_mint_via(wsink.duplicate(), d.id, user.id, d.client_name.clone(), hash, suffix, raw, now, now)
                             if !ok {
                                 return render_device_page(cfg, req, user, "invalid".clone(), row, code)
                             }
@@ -155,7 +155,7 @@ pub fn device_approve_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req
     }
 }
 
-pub fn device_deny_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn device_deny_route(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login?next=/device"),
         .Some(user) => {
@@ -164,7 +164,7 @@ pub fn device_deny_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: h
             match row.clone() {
                 .Some(d) => {
                     if state_for(d.clone(), now_ms()) == "pending" {
-                        let _ = deny_device_via(wsink, d.id)
+                        let _ = deny_device_via(wsink.duplicate(), d.id)
                     }
                 }
                 .None => {}
@@ -179,7 +179,7 @@ pub fn device_deny_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: h
     }
 }
 
-pub fn device_start_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn device_start_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     let body: str = body_text_of(req)
     let name: str = sanitize_client_name(match json_str_field(body.clone(), "client_name") {
         .Some(v) => v,
@@ -191,7 +191,7 @@ pub fn device_start_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
         .None => "".clone(),
     }, 200u64)
     let now: i64 = now_ms()
-    let _ = purge_devices_via(wsink, now)
+    let _ = purge_devices_via(wsink.duplicate(), now)
     let base: str = cfg.base_url.clone()
     let base_trimmed: str = base.clone()
     while base_trimmed.ends_with("/") {
@@ -205,7 +205,7 @@ pub fn device_start_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
                 match gen_user_code() {
                     .Some(user_code) => {
                         let hash: str = hash_token(raw_code.clone())
-                        if create_device_code_via(wsink, hash, user_code.clone(), name.clone(), ip.clone(), ua.clone(), now + DEVICE_TTL_MS, now) {
+                        if create_device_code_via(wsink.duplicate(), hash, user_code.clone(), name.clone(), ip.clone(), ua.clone(), now + DEVICE_TTL_MS, now) {
                             return json_response(200u16, "{\"success\":true,\"device_code\":\"${raw_code}\",\"user_code\":\"${user_code}\",\"verification_url\":\"${base_trimmed}/device?code=${user_code}\",\"expires_in\":600,\"interval\":5}")
                         }
                     }
@@ -218,7 +218,7 @@ pub fn device_start_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
     json_err_response(500u16, "could not start device flow")
 }
 
-pub fn device_token_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn device_token_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     let body: str = body_text_of(req)
     let device_code: str = match json_str_field(body.clone(), "device_code") {
         .Some(v) => trim_str(v),
@@ -234,13 +234,13 @@ pub fn device_token_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
         .None => json_err_response(400u16, "expired_token"),
         .Some(d) => {
             if now > d.expires_at {
-                let _ = purge_devices_via(wsink, now)
+                let _ = purge_devices_via(wsink.duplicate(), now)
                 return json_err_response(400u16, "expired_token")
             }
             match d.status.clone() {
                 "pending" => {
                     let slow: bool = d.last_polled_at > 0i64 && now - d.last_polled_at < POLL_INTERVAL_MS
-                    let _ = mark_device_polled_via(wsink, d.id, now)
+                    let _ = mark_device_polled_via(wsink.duplicate(), d.id, now)
                     if slow {
                         json_err_response(429u16, "slow_down")
                     } else {
@@ -248,11 +248,11 @@ pub fn device_token_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
                     }
                 }
                 "denied" => {
-                    let _ = delete_device_via(wsink, d.id)
+                    let _ = delete_device_via(wsink.duplicate(), d.id)
                     json_err_response(400u16, "access_denied")
                 }
                 "approved" => {
-                    match consume_device_key_via(wsink, d.id) {
+                    match consume_device_key_via(wsink.duplicate(), d.id) {
                         .Some(raw) => {
                             let esc: str = json_escape(raw.clone())
                             json_response(200u16, "{\"success\":true,\"access_token\":\"${esc}\",\"api_key\":\"${esc}\",\"token_type\":\"Bearer\"}")

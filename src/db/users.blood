@@ -169,9 +169,9 @@ test "db users lifecycle (db::users parity)" {
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            let u1: Option<User> = create_user_via(wsink, "one@t.id", "hash1", "One", now_ms(), "", 0i64)
+            let u1: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "one@t.id", "hash1", "One", now_ms(), "", 0i64)
             assert u1 is .Some(_)
-            let u2: Option<User> = create_user_via(wsink, "two@t.id", "hash2", "", now_ms(), "", 0i64)
+            let u2: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "two@t.id", "hash2", "", now_ms(), "", 0i64)
             assert u2 is .Some(_)
             // Writer replies only after COMMIT: reads see the rows at once.
             let found: Option<User> = try { find_user_by_email(db_path, "one@t.id")? } catch { _ => .None }
@@ -197,15 +197,15 @@ test "db users lifecycle (db::users parity)" {
                 .Some(u) => u.id,
                 .None => 0i64,
             }
-            assert update_user_name_via(wsink, uid, "Uno")
+            assert update_user_name_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), uid, "Uno")
             let renamed: Option<User> = try { find_user_by_email(db_path, "one@t.id")? } catch { _ => .None }
             match renamed {
                 .Some(u) => assert u.name == "Uno",
                 .None => assert false,
             }
-            assert !update_user_name_via(wsink, 9999i64, "Ghost")
+            assert !update_user_name_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), 9999i64, "Ghost")
             // Google link: OAuth-only create, find by google_id, link once.
-            let gu: Option<User> = create_user_via(wsink, "guser@t.id", "".clone(), "G User", now_ms(), "gid-1", now_ms())
+            let gu: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "guser@t.id", "".clone(), "G User", now_ms(), "gid-1", now_ms())
             match gu {
                 .Some(u) => {
                     assert u.google_id == "gid-1"
@@ -218,8 +218,8 @@ test "db users lifecycle (db::users parity)" {
                 .Some(u) => assert u.email == "guser@t.id",
                 .None => assert false,
             }
-            assert link_google_via(wsink, uid, "gid-2")
-            assert !link_google_via(wsink, uid, "gid-3")
+            assert link_google_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), uid, "gid-2")
+            assert !link_google_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), uid, "gid-3")
             let linked: Option<User> = try { find_user_by_email(db_path, "one@t.id")? } catch { _ => .None }
             match linked {
                 .Some(u) => assert u.google_id == "gid-2",

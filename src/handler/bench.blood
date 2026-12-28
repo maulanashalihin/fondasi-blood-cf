@@ -22,7 +22,7 @@ pub fn bench_list_route(cfg: Config, mut req: http.Request) -> http.Response nee
     json_response(200u16, "{\"data\":[${items}]}")
 }
 
-pub fn bench_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn bench_create_route(cfg: Config, wsink: WriteTransport, mut req: http.Request) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     if !cfg.bench_enabled {
         return http.Response.status(404u16)
     }
@@ -42,7 +42,7 @@ pub fn bench_create_route(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: 
     if berr.len() > 0u64 {
         return json_response(422u16, "{\"error\":\"${json_escape(berr)}\"}")
     }
-    match create_note_via(wsink, title.clone(), note_body.clone(), BENCH_USER_ID, now_ms()) {
+    match create_note_via(wsink.duplicate(), title.clone(), note_body.clone(), BENCH_USER_ID, now_ms()) {
         .Some(made) => json_response(201u16, "{\"data\":{\"id\":${made.id}}}"),
         .None => json_response(500u16, "{\"error\":\"bench create failed\"}"),
     }

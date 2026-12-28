@@ -61,7 +61,7 @@ pub fn todos_page_route(cfg: Config, mut req: http.Request) -> http.Response nee
     }
 }
 
-pub fn todo_create(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn todo_create(cfg: Config, wsink: WriteTransport, mut req: http.Request, pairs: Vec<(str, str)>) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login"),
         .Some(user) => {
@@ -84,7 +84,7 @@ pub fn todo_create(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Re
                 let page: html.Html = todos_page(user, csrf.clone(), read_flash(req), .Some(terr.clone()), todos, 1u64, total_pages_of(total), open)
                 return with_csrf_cookie(cfg, http.Response.html(422u16, page), set_cookie)
             }
-            match create_todo_via(wsink, title.clone(), user.id, now_ms()) {
+            match create_todo_via(wsink.duplicate(), title.clone(), user.id, now_ms()) {
                 .Some(made) => {
                     if want_json {
                         return json_response(201u16, "{\"data\":{\"id\":${made.id},\"title\":\"${json_escape(title.clone())}\"}}")
@@ -111,7 +111,7 @@ pub fn todo_create(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Re
 
 /// Toggle (`toggle == true`) or delete one of the caller's todos.
 /// Unknown or other-owned ids are a 404 by SQL construction.
-pub fn todo_action(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Request, toggle: bool) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
+pub fn todo_action(cfg: Config, wsink: WriteTransport, mut req: http.Request, toggle: bool) -> http.Response needs { Shim, std.sys.Clock, std.sys.Random } fails { DbError } {
     match current_user(cfg.db_path, req)? {
         .None => redirect303("/login"),
         .Some(user) => {
@@ -128,9 +128,9 @@ pub fn todo_action(cfg: Config, wsink: std.sync.Sink<WriteJob>, mut req: http.Re
                 .Some(todo) => {
                     if toggle {
                         let next_done: i64 = if todo.done == 1i64 { 0i64 } else { 1i64 }
-                        let _ = set_todo_done_via(wsink, todo.id, user.id, next_done)
+                        let _ = set_todo_done_via(wsink.duplicate(), todo.id, user.id, next_done)
                     } else {
-                        let _ = delete_todo_via(wsink, todo.id, user.id)
+                        let _ = delete_todo_via(wsink.duplicate(), todo.id, user.id)
                     }
                     if wants_partial(req) {
                         let todos: Vec<Todo> = first_page_todos(cfg.db_path, user.id)?

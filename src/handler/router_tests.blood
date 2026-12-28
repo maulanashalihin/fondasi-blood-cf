@@ -15,10 +15,12 @@ test "home, health and static assets respond" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let home: http.Response = http.call(http.Method.Get, "/")
                 assert home.status == 200u16
                 let home_body: str = body_text(home)
@@ -83,10 +85,12 @@ test "healthz json envelope (healthz_ok + health_json parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let plain: http.Response = http.call(http.Method.Get, "/healthz")
                 assert plain.status == 200u16
                 assert body_text(plain) == "ok"
@@ -116,10 +120,12 @@ test "security.txt and favicon.ico (not_found_and_security_txt parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let sec: http.Response = http.call(http.Method.Get, "/.well-known/security.txt")
                 assert sec.status == 200u16
                 assert body_text(sec).contains("Contact: https://github.com/maulanashalihin/fondasi-blood/security/advisories/new")
@@ -151,14 +157,16 @@ test "prod csrf field and header token (prod_csrf + prod_csrf_header_token parit
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
             let prod_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: db_path.clone(), base_url: "http://localhost:8082", env: "prod", workers: 4u64, started_at_ms: 0i64, bench_enabled: false, trust_proxy: false, enable_json_api: false, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(prod_cfg.clone(), wsink) } {
+            provide { FondasiAppTest(prod_cfg.clone(), transport) } {
                 match hash_password("password123") {
                     .Some(hash) => {
-                        let made: Option<User> = create_user_via(wsink, "ada@example.com", hash, "", now_ms(), "", 0i64)
+                        let made: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "ada@example.com", hash, "", now_ms(), "", 0i64)
                         assert made is .Some(_)
                     }
                     .None => assert false,
@@ -202,15 +210,17 @@ test "bench harness gated by ENABLE_BENCH (bench parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let off: http.Response = http.call(http.Method.Get, "/bench/notes")
                 assert off.status == 404u16
             }
             let bench_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: db_path.clone(), base_url: "http://localhost:8082", env: "dev", workers: 4u64, started_at_ms: 0i64, bench_enabled: true, trust_proxy: false, enable_json_api: false, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(bench_cfg, wsink) } {
+            provide { FondasiAppTest(bench_cfg, transport) } {
                 // Seed user id 1 (bench rows are user_id=1 by design).
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=bench@t.id&password=password123")
                 assert reg.status == 303u16
@@ -246,10 +256,12 @@ test "session expiry enforced and boot purge sweeps (purge parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let reg: http.Response = http.call(http.Method.Post, "/register", "", "email=purge@t.id&password=password123")
                 assert reg.status == 303u16
                 let token: str = match http.Cookie.get(header_or(reg, "Set-Cookie"), SESSION_COOKIE) {
@@ -284,10 +296,12 @@ test "security headers, request id and cache contract (security/requestid/cache 
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let home: http.Response = http.call(http.Method.Get, "/")
                 assert home.status == 200u16
                 assert header_or(home.clone(), "X-Content-Type-Options") == "nosniff"
@@ -323,7 +337,7 @@ test "security headers, request id and cache contract (security/requestid/cache 
                 assert !header_or(reg, "Set-Cookie").contains("Secure")
             }
             let prod_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: db_path.clone(), base_url: "https://example.com", env: "prod", workers: 4u64, started_at_ms: 0i64, bench_enabled: false, trust_proxy: false, enable_json_api: false, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(prod_cfg.clone(), wsink) } {
+            provide { FondasiAppTest(prod_cfg.clone(), transport) } {
                 let page: http.Response = http.call(http.Method.Get, "/login")
                 assert page.status == 200u16
                 assert header_or(page.clone(), "Strict-Transport-Security").contains("max-age=31536000")
@@ -351,10 +365,12 @@ test "static contract, traversal and events lane (static parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let css: http.Response = http.call(http.Method.Get, asset_path("app", "css", APP_CSS))
                 assert header_or(css, "Content-Type").contains("text/css")
                 let js: http.Response = http.call(http.Method.Get, asset_path("app", "js", APP_JS))
@@ -433,10 +449,12 @@ test "shell rendering contracts (theme_toggle/nav/forms/display-name parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 // Guest shell carries the theme toggle.
                 let anon_home: http.Response = http.call(http.Method.Get, "/")
                 assert anon_home.status == 200u16
@@ -457,11 +475,11 @@ test "shell rendering contracts (theme_toggle/nav/forms/display-name parity)" {
                     .None => "".clone(),
                 }
                 assert token.len() == 64u64
-                let t1: Option<Todo> = create_todo_via(wsink, "one", 1i64, now_ms())
+                let t1: Option<Todo> = create_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "one", 1i64, now_ms())
                 assert t1 is .Some(_)
-                let t2: Option<Todo> = create_todo_via(wsink, "two", 1i64, now_ms())
+                let t2: Option<Todo> = create_todo_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "two", 1i64, now_ms())
                 assert t2 is .Some(_)
-                let n1: Option<Note> = create_note_via(wsink, "note one", "", 1i64, now_ms())
+                let n1: Option<Note> = create_note_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "note one", "", 1i64, now_ms())
                 assert n1 is .Some(_)
 
                 let home: http.Response = http.call(http.Method.Get, "/", cookie_headers(token.clone(), false))
@@ -516,10 +534,12 @@ test "flash toast rendering (flash_toast_call_maps_kinds parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let csrf_part: str = "fondasi_csrf=knowntoken123456; "
 
                 let ok_flash: str = b64_encode("success|Profile updated.")
@@ -573,15 +593,17 @@ test "bench edges (bench parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let off_post: http.Response = http.call(http.Method.Post, "/bench/notes", "Content-Type: application/json\r\n", "{\"title\":\"x\",\"body\":\"y\"}")
                 assert off_post.status == 404u16
             }
             let bench_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: db_path.clone(), base_url: "http://localhost:8082", env: "dev", workers: 4u64, started_at_ms: 0i64, bench_enabled: true, trust_proxy: false, enable_json_api: false, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(bench_cfg, wsink) } {
+            provide { FondasiAppTest(bench_cfg, transport) } {
                 // No user 1 yet: the FK makes the writer refuse -> 500.
                 let orphan: http.Response = http.call(http.Method.Post, "/bench/notes", "Content-Type: application/json\r\n", "{\"title\":\"x\",\"body\":\"y\"}")
                 assert orphan.status == 500u16
@@ -625,10 +647,12 @@ test "broken db health and errors (healthz_broken_db_is_503 + broken_table_500s 
         let wsink0: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw0)
         raw0.release()
         defer wsink0.release()
+        let transport0: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink0))
+        defer release_write_transport(move transport0)
         defer std.sync.Channel.close_drain(move wjobs0) { move j => consume_write_reply(j) }
         scope {
             let broken_cfg: Config = Config { port: 8082u16, bind_addr: http.LOOPBACK, db_path: broken_path.clone(), base_url: "http://localhost:8082", env: "dev", workers: 4u64, started_at_ms: 0i64, bench_enabled: false, trust_proxy: false, enable_json_api: false, access_log: "off", public_dir: "public".clone(), google_client_id: "".clone(), google_client_secret: "".clone(), google_auth_url: "https://accounts.google.com/o/oauth2/v2/auth".clone(), google_token_url: "https://oauth2.googleapis.com/token".clone(), google_userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".clone() }
-            provide { FondasiAppTest(broken_cfg, wsink0) } {
+            provide { FondasiAppTest(broken_cfg, transport0) } {
                 let zh: http.Response = http.call(http.Method.Get, "/healthz")
                 assert zh.status == 503u16
                 assert body_text(zh) == "unhealthy"
@@ -650,13 +674,15 @@ test "broken db health and errors (healthz_broken_db_is_503 + broken_table_500s 
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 match hash_password("password123") {
                     .Some(hash) => {
-                        let made: Option<User> = create_user_via(wsink, "broken@t.id", hash, "", now_ms(), "", 0i64)
+                        let made: Option<User> = create_user_via(WriteTransport.Channel(std.sync.Sink.share(wsink)), "broken@t.id", hash, "", now_ms(), "", 0i64)
                         assert made is .Some(_)
                     }
                     .None => assert false,
@@ -700,10 +726,12 @@ test "auth rate limiter (ratelimit limit_and_reset parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(test_cfg(db_path), wsink) } {
+            provide { FondasiAppTest(test_cfg(db_path), transport) } {
                 let i: u64 = 0u64
                 while i < 31u64 {
                     let r: http.Response = http.call(http.Method.Post, "/register", "", "email=bad&password=x")
@@ -741,10 +769,12 @@ test "public files served from disk (public parity)" {
         let wsink: std.sync.Sink<WriteJob> = std.sync.Sink.share(raw_sink)
         raw_sink.release()
         defer wsink.release()
+        let transport: WriteTransport = WriteTransport.Channel(std.sync.Sink.share(wsink))
+        defer release_write_transport(move transport)
         defer std.sync.Channel.close_drain(move wjobs) { move j => consume_write_reply(j) }
         scope {
             let wh: std.tasks.Task<(), std.tasks.NoError> = fork { writer_actor(db_path, wjobs) }
-            provide { FondasiAppTest(cfg, wsink) } {
+            provide { FondasiAppTest(cfg, transport) } {
                 let hello: http.Response = http.call(http.Method.Get, "/public/hello.txt")
                 assert hello.status == 200u16
                 match hello.header("Cache-Control") {
