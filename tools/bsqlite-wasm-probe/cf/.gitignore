@@ -1,4 +1,0 @@
-src/app.wasm
-src/http.wasm
-.wrangler/
-node_modules/

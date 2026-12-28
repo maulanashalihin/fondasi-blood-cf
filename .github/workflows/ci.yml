@@ -38,7 +38,7 @@ jobs:
       contents: read
       id-token: write # Codecov OIDC upload (no stored token required)
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Clang + lld (Blood native lane + wasm link)
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
@@ -52,13 +52,13 @@ jobs:
           command -v wasm-ld
       - name: Install Blood 0.0.25 (pinned — package.lock refs tags/v0.0.25)
         run: |
-          curl -fsSL --retry 5 --retry-delay 3 -o install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          curl -fsSL --retry 5 --retry-delay 3 -o install.sh https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
           sh install.sh --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch dependencies (blood pkg fetch)
         run: blood pkg fetch
       - name: Install Bun (CSS build only)
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: CSS + favicon drift check (regenerating must not change the committed generated files)
         run: |
           ./scripts/dev.sh css
@@ -75,7 +75,7 @@ jobs:
       - name: "Coverage gate (reachability: new untested functions fail CI)"
         run: python3 scripts/coverage_lcov.py lcov.info
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
