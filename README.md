@@ -10,15 +10,20 @@ open it, register any email/password, and try the todos app.
 
 ## Install
 
-Run the installer first — it installs the Blood toolchain (and the fondasi CLI):
+Two ways to get this app — pick one.
+
+Via the installer and the `fondasi` CLI:
 
 ```sh
 curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
+fondasi new blood-cf my-app
+cd my-app
 ```
 
-Then clone this repo:
+Via git clone:
 
 ```sh
+curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
 git clone https://github.com/maulanashalihin/fondasi-blood-cf.git
 cd fondasi-blood-cf
 ```
