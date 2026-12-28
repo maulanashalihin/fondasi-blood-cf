@@ -13,19 +13,27 @@
 // counter_step returns image bytes written (>= 0) or a negative
 // stage code; see src/counter.blood.
 import wasmModule from "./app.wasm";
+import httpModule from "./http.wasm";
 
-let instancePromise = null;
+const instancePromises = new Map();
 
-function getInstance() {
-  if (!instancePromise) {
-    instancePromise = (async () => {
-      const r = await WebAssembly.instantiate(wasmModule, {});
-      const instance = r instanceof WebAssembly.Instance ? r : r.instance;
-      instance.exports.__wasm_call_ctors?.();
-      return instance;
-    })();
+function getInstance(module = wasmModule) {
+  if (!instancePromises.has(module)) {
+    instancePromises.set(
+      module,
+      (async () => {
+        const r = await WebAssembly.instantiate(module, {});
+        const instance = r instanceof WebAssembly.Instance ? r : r.instance;
+        instance.exports.__wasm_call_ctors?.();
+        return instance;
+      })(),
+    );
   }
-  return instancePromise;
+  return instancePromises.get(module);
+}
+
+function dropInstance(module = wasmModule) {
+  instancePromises.delete(module);
 }
 
 // One synchronous wasm step: copy image in, call, copy image out.
@@ -85,7 +93,7 @@ export class Counter {
     } catch (e) {
       // A trapped wasm instance is poisoned; drop it so the next
       // request (here or at /) instantiates a fresh one.
-      instancePromise = null;
+      dropInstance();
       return json({ error: String(e) }, 500);
     }
   }
@@ -120,8 +128,18 @@ export default {
         ex.blood_free(outPtr, 32);
         return json({ rc, hash16: hex.slice(0, 16), ms: Math.round(performance.now() - t1) });
       } catch (e) {
-        instancePromise = null;
+        dropInstance();
         return json({ error: String(e), ms: Date.now() - t1 }, 500);
+      }
+    }
+    if (url.pathname === "/http") {
+      try {
+        const instance = await getInstance(httpModule);
+        const rc = instance.exports.http_probe_run();
+        return json({ wasm: "http_probe", rc, ok: rc === 0 }, rc === 0 ? 200 : 500);
+      } catch (e) {
+        dropInstance(httpModule);
+        return json({ error: String(e) }, 500);
       }
     }
     if (url.pathname === "/counter") {
@@ -137,7 +155,7 @@ export default {
         rc === 0 ? 200 : 500,
       );
     } catch (e) {
-      instancePromise = null;
+      dropInstance();
       return json({ error: String(e) }, 500);
     }
   },

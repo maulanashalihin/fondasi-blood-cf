@@ -71,3 +71,60 @@ then `blood pkg lock`.
   that way; no CPU-limit error on THIS account (plan limits not
   verified — do not generalize to the free plan). After redeploys
   GET /counter continued at count=4: DO storage survives deploys.
+- 2026-12-28 probe (http): `tools/http-wasm-probe` — a one-route
+  http.App (routes/handle) driven by http.call, the exact lane
+  FondasiAppTest uses for dispatch_worker — builds freestanding
+  wasm32-unknown-unknown cdylib (207KB raw / 75KB gzip, ZERO
+  imports) and wasm32-wasip1, and runs under Bun (rc=0).
+  Deployed into the same Worker at GET /http: live rc=0,
+  HTTP 200 (version 2d6d3784-3231-4ea9-9162-245fdab9f21e);
+  /counter continued to count=5. So pkg/http's in-process lane
+  is wasm-viable; only its socket/TLS/listen layers are not.
+
+## Fondasi-blood port map (from the probe evidence above)
+
+Proven on workerd: bsqlite SQL incl. image export/import,
+http.App+http.call dispatch, argon2id at production params,
+DO-storage persistence across requests and deploys, and the
+@export cdylib boundary (slice in/out + blood_alloc, no JSPI
+needed when JS marshals at request boundaries).
+
+Remaining blockers for fondasi itself, in dependency order:
+
+1. Shim: replace the C extern service with a pure-Blood service.
+   Whole-request shape: JS loads the DB image from the DO before
+   the call; a Blood layer opens open_memory(image) once, serves
+   all Shim ops from that Database (mutex cell), exports the
+   image back on writes only; JS stores it after. The 50 op
+   signatures in src/db/ffi.blood stay; only the implementation
+   (SQL now via exec_params/query_params instead of shim.c)
+   changes. Native/VPS build can keep the FFI layer behind the
+   same service interface, or switch to bsqlite file DBs too
+   (then `blood test` is the regression net for SQL subset).
+2. Host services dispatch_worker needs that freestanding wasm
+   lacks: Random (entropy must be bridged from JS
+   crypto.getRandomValues via an extern layer), Clock
+   (Clock.Live untested on wasm; probes used Clock.Fixed —
+   fondasi's monotonic now_ms needs a per-isolate counter layer),
+   Fs (public/ served from Workers static assets/R2 via extern,
+   or proxied in JS before Blood), http.Client (Google OAuth
+   only: JSPI fetch extern, or Stub = Google off in CF v1),
+   Stdio (Null layer suffices).
+3. Entry: BoundServer/WorkerPool/PoolTasks/writer actor/SSE
+   ticker collapse into JS fetch -> one DO -> one exported
+   handle(request bytes) -> response bytes call per request,
+   serial inside the DO (image loaded once, stored once).
+   /events SSE becomes a DO websocket or is dropped in CF v1.
+4. Config: load_config reads Env; CF variant takes a serialized
+   env object from JS at first call per isolate.
+5. Rate limiter: global atomics become per-isolate state; under
+   the single-DO design they reset on eviction unless moved
+   into DB rows in the image.
+6. Size: probes gzip to 1.91MB (bsqlite) + 76KB (http lane);
+   a full fondasi build should land ~2-2.5MB gzip — inside the
+   paid 10MB limit, borderline for free 3MB (measure; wasm-opt
+   via the binaryen npm package is the known lever).
+
+Status vs goal: (1) probe deployed and answering — done;
+(2) DO persistence across requests/deploys — done;
+(3) fondasi blockers from build evidence — this section.

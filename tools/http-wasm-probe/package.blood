@@ -1,0 +1,20 @@
+/// Experiment probe (branch experiment/bsqlite-wasm): does pkg/http's
+/// in-process App lane (http.call, the lane FondasiAppTest uses)
+/// compile to freestanding wasm32 without BoundServer/TLS layers?
+Package {
+    name: "http_probe"
+    version: "0.1.0"
+    entry: "http_probe.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["http_probe_run"]
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
