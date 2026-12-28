@@ -221,6 +221,11 @@ Status vs goal: (1) probe deployed and answering — done;
 - 2026-12-28 docs: README.md and AGENTS.md rewritten for this
   repo (dual-target architecture, CF deploy/runbook, entry rules
   incl. the no-fork trap, current limits); pushed to cf main.
+- 2026-12-28 coverage gate: reachability script cannot trace
+  helpers called only from layer ops (bsqlite_shim helpers went
+  red). Fixed honestly with a colocated unit test calling every
+  helper + image-op semantics directly (75 tests). Gate green:
+  267/268 functions (allowlisted health_payload only).
 - 2026-12-28 fase-2 research (DO SQLite storage backend):
   docs + live probe (`tools/dosql-probe`, Blood layer over one
   host import `cf_do_sql`; wire = tagged cells both ways,

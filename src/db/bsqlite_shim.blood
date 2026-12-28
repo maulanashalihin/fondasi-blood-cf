@@ -1337,3 +1337,87 @@ fn fill_device(mut out: [i64], vals: [bsqlite.OwnedVal], mut codebuf: [u8], mut 
     out[8u64] = copy_cell(mut uabuf, vals, 8u64).to_i64()
     out[9u64] = copy_cell(mut statusbuf, vals, 9u64).to_i64()
 }
+
+// --- tests (discovered by blood test; not part of the release binary) ---
+
+test "bsqlite shim helpers (slot/box/sql/cells/fill/image ops)" {
+    provide { std.sys.MemFs() } {
+        assert bytes_str("abc") == "abc"
+        match text_val("xy") {
+            .Text(s) => assert s.view_of().eq(b"xy"),
+            _ => assert false,
+        }
+        let cell: std.sync.Shared<std.sync.Mutex<DbSlot>> = slot_new(false)
+        cell.with_mutex(|mut slot: DbSlot| {
+            let db: bsqlite.Database = match slot_take_db(mut slot, "/t.db") {
+                .Some(d) => d,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert exec_changes(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", []) == 0i64
+            assert exec_changes(mut db, "INSERT INTO t(name) VALUES(?1)", [bsqlite.OwnedVal.text("hi")]) == 1i64
+            match query_rows(mut db, "SELECT id, name FROM t", []) {
+                .Some(r) => {
+                    assert r.rows.len() == 1u64
+                    let rv: [bsqlite.OwnedVal] = r.rows[0u64].vals.view_of()
+                    assert cell_int(rv, 0u64) == 1i64
+                    assert cell_text_len(rv, 1u64) == 2u64
+                    let buf: Vec<u8> = zero_buf(8u64)
+                    assert copy_cell(mut buf, rv, 1u64) == 2u64
+                    assert buf[0u64] == 104u8 && buf[1u64] == 105u8
+                    let big: Vec<u8> = zero_buf(8u64)
+                    assert copy_cell_at(mut big, 3u64, rv, 1u64) == 2u64
+                    assert big[3u64] == 104u8 && big[4u64] == 105u8
+                },
+                .None => assert false,
+            }
+            slot_put_db(mut slot, "/t.db", move db)
+            // Path switch closes the old DB and opens the new one.
+            let db2: bsqlite.Database = match slot_take_db(mut slot, "/t2.db") {
+                .Some(d) => d,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            slot_put_db(mut slot, "/t2.db", move db2)
+        })
+        std.sync.Shared.release_mutex(move cell)
+        // fill_user / fill_device over hand-built rows.
+        let uout: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+        let uvals: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(7i64), bsqlite.OwnedVal.text("a@b.c"), bsqlite.OwnedVal.text("h"), bsqlite.OwnedVal.text("Ada"), bsqlite.OwnedVal.text("admin"), bsqlite.OwnedVal.Int(5i64), bsqlite.OwnedVal.Int(9i64), bsqlite.OwnedVal.text("g1")]
+        let eb1: Vec<u8> = zero_buf(16u64)
+        let eb2: Vec<u8> = zero_buf(16u64)
+        let eb3: Vec<u8> = zero_buf(16u64)
+        let eb4: Vec<u8> = zero_buf(16u64)
+        let eb5: Vec<u8> = zero_buf(16u64)
+        fill_user(mut uout, uvals.view_of(), mut eb1, mut eb2, mut eb3, mut eb4, mut eb5)
+        assert uout[0u64] == 7i64 && uout[1u64] == 9i64 && uout[2u64] == 5i64 && uout[6u64] == 5i64 && uout[7u64] == 2i64
+        let dout: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+        let dvals: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(3i64), bsqlite.OwnedVal.Int(4i64), bsqlite.OwnedVal.Int(5i64), bsqlite.OwnedVal.Int(6i64), bsqlite.OwnedVal.Int(7i64), bsqlite.OwnedVal.text("CODE1"), bsqlite.OwnedVal.text("cli"), bsqlite.OwnedVal.text("1.2.3.4"), bsqlite.OwnedVal.text("ua"), bsqlite.OwnedVal.text("pending")]
+        let db1: Vec<u8> = zero_buf(16u64)
+        let db2: Vec<u8> = zero_buf(16u64)
+        let db3: Vec<u8> = zero_buf(16u64)
+        let db4: Vec<u8> = zero_buf(16u64)
+        let db5: Vec<u8> = zero_buf(16u64)
+        fill_device(mut dout, dvals.view_of(), mut db1, mut db2, mut db3, mut db4, mut db5)
+        assert dout[0u64] == 3i64 && dout[4u64] == 7i64 && dout[5u64] == 5i64 && dout[9u64] == 7i64
+        // open_db_file direct (MemFs path also taken via slot_take_db).
+        match open_db_file("/direct.db") {
+            .Some(d) => bsqlite.Database.close(move d),
+            .None => assert false,
+        }
+    }
+    provide { std.sys.MemFs(), Shim.Bsql(false) } {
+        let ob: Vec<u8> = zero_buf(16u64)
+        assert Shim.export_image(mut ob) == -1
+        assert Shim.import_image("x") == -1
+    }
+    provide { std.sys.MemFs(), Shim.Bsql(true) } {
+        assert Shim.import_image("") == 0
+        let ob2: Vec<u8> = zero_buf(16u64)
+        assert Shim.export_image(mut ob2) == 0
+    }
+}
