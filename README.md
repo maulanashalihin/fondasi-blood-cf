@@ -10,22 +10,20 @@ open it, register any email/password, and try the todos app.
 
 ## Install
 
-1. **Run the installer first** — it installs the Blood toolchain
-   (and the `fondasi` CLI):
+Run the installer first — it installs the Blood toolchain (and the fondasi CLI):
 
-   ```sh
-   curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
-   ```
+```sh
+curl -fsSL https://fondasi.dev/install.sh | sh -s -- --blood
+```
 
-2. **Then clone this repo**:
+Then clone this repo:
 
-   ```sh
-   git clone https://github.com/maulanashalihin/fondasi-blood-cf.git
-   cd fondasi-blood-cf
-   ```
+```sh
+git clone https://github.com/maulanashalihin/fondasi-blood-cf.git
+cd fondasi-blood-cf
+```
 
-   Continue with [Develop](#develop) below: build the wasm entry,
-   run the local harness, then deploy.
+Continue with Develop below: build the wasm entry, run the local harness, then deploy.
 
 ## How it runs on Cloudflare
 
