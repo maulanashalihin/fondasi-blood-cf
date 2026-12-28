@@ -6,7 +6,7 @@ Package {
     entry: "bsqlite_probe.main"
     src: "src"
     ffi: Ffi {
-        symbols: ["bsqlite_probe_run"]
+        symbols: ["bsqlite_probe_run", "bsqlite_counter_step"]
     }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

@@ -48,3 +48,16 @@ then `blood pkg lock`.
   Live at fondasi-bsqlite-probe.<account>.workers.dev:
   GET / -> {"wasm":"bsqlite_probe","rc":0,"ok":true}; upload
   4926 KiB / gzip 1816 KiB, version 48d1feda-6667-44fe-8040-d6e922c23260.
+- 2026-12-28 deploy (DO): high-level bsqlite Database has NO image
+  export (checked every pub Database method in the locked pkg) —
+  the export path is the C ABI (`c_bs_open_image`/`c_bs_exec`/
+  `c_bs_prepare`/`c_bs_step`/`c_bs_column_int64`/`c_bs_export_image`,
+  consts in `bsqlite.ABI_*`). Added `@export("bsqlite_counter_step")`
+  (image in, out buffer, count out-param; negative = stage code),
+  providing MemFs + Clock.Fixed. Local Bun simulation of the DO
+  cycle: counts 1,2,3 with a stable 8192-byte image. Worker gained
+  a `Counter` DO class (storage key "img", sqlite-backed class,
+  migration v1) routing GET /counter to a named stub; deployed
+  (version 7f77b4b1-9f10-4537-a295-ab8b3e3102b0) and verified
+  live: three GET /counter -> count 1, 2, 3, imgBytes 8192.
+  No JSPI needed: JS awaits storage, then calls wasm synchronously.
