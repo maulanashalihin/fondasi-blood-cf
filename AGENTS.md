@@ -130,8 +130,9 @@ or the write transport.
   implicit transactions and single multi-statement execs (see
   `init_db_do`). Shim `begin/commit/rollback` are no-ops on this
   backend; `import_image`/`export_image` are retired no-ops.
-- **Bridges are the only wasm imports:** `env.cf_now_ns` (u64 ns)
-  and `env.cf_random_fill(ptr,len)`. New host needs go through
+- **Bridges are the only wasm imports:** `env.cf_now_ns` (u64 ns),
+  `env.cf_random_fill(ptr,len)`, and `env.cf_do_sql` (SQL over DO
+  storage, see DO SQL protocol above). New host needs go through
   `CfHost` + JS implementations + `ffi.symbols` in
   `tools/fondasi-cf/package.blood`, and must not leak into the
   app package (that is why the entry is a separate member).
