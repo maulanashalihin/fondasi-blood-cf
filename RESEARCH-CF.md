@@ -218,3 +218,6 @@ Status vs goal: (1) probe deployed and answering — done;
   fondasi-blood changes). The fondasi-blood repo itself is
   unchanged. Follow-up in the new repo: replace the inherited
   README with CF deployment docs.
+- 2026-12-28 docs: README.md and AGENTS.md rewritten for this
+  repo (dual-target architecture, CF deploy/runbook, entry rules
+  incl. the no-fork trap, current limits); pushed to cf main.
