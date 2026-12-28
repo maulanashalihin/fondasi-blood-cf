@@ -196,3 +196,19 @@ Status vs goal: (1) probe deployed and answering — done;
   and todos survive a fresh instance fed only the exported
   image. One parser fix along the way: join_headers skips empty
   lines (headerless requests 400'd in http.call).
+- 2026-12-28 deploy: fondasi_cf cf/build.sh + wrangler deploy
+  (account via CLOUDFLARE_ACCOUNT_ID env, id not committed;
+  upload 6026 KiB / gzip 2199 KiB, version f6254a50). Live
+  fondasi-blood.<account>.workers.dev E2E (python, browser UA —
+  CF bot filter 1010s default urllib UA; first hit after deploy
+  returned a transient 1101, then stable): GET /health ok,
+  GET / 200 (19.8KB home), GET /register + POST /register 303
+  with session cookie (prod CSRF on), GET /todos 200, POST
+  /todos, todo listed, persists across requests. After a second
+  deploy (version 10e98450): fresh login via argon2id verify
+  on Workers, todo still listed — DO image survives redeploys.
+  Known v1 limits: Google OAuth stubbed off (empty env), /public
+  hand files not served by the Blood lane, request bodies are
+  text, writes commit per job (no group batching), whole DB
+  image is copied in/out per request, one DO serializes all
+  traffic, and SSE /events runs through the App lane (no hub).
