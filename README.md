@@ -4,6 +4,10 @@ Fullstack app (auth + todos/notes + JSON API) written in
 [Blood](https://blood-lang.org), compiled to WebAssembly and
 deployed on **Cloudflare Workers + Durable Objects**.
 
+**Live demo:** [fondasi-blood.bisnis-maulanashalihin.workers.dev](https://fondasi-blood.bisnis-maulanashalihin.workers.dev) —
+open it, register any email/password, and try the todos app.
+(Public demo instance; its data persists in the Durable Object.)
+
 ## How it runs on Cloudflare
 
 ```
