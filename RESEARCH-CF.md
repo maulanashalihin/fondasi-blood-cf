@@ -221,6 +221,11 @@ Status vs goal: (1) probe deployed and answering — done;
 - 2026-12-28 docs: README.md and AGENTS.md rewritten for this
   repo (dual-target architecture, CF deploy/runbook, entry rules
   incl. the no-fork trap, current limits); pushed to cf main.
+- 2026-12-28 closeout: demo DB wiped to empty (temp wipe route,
+  deleteAll), fresh-register E2E re-verified on the empty DO SQL
+  DB, wiped again, temp routes removed, final clean deploy
+  (fad7c02a) verified: /health ok, /wipe-db-final 404, register
+  page 200 with zero users. Fase 2 complete.
 - 2026-12-28 coverage gate: reachability script cannot trace
   helpers called only from layer ops (bsqlite_shim helpers went
   red). Fixed honestly with a colocated unit test calling every
