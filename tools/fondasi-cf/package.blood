@@ -1,0 +1,12 @@
+/// Cloudflare Workers entry for fondasi_blood (wasm32 cdylib +
+/// JS host in cf/). The native binary remains fondasi_blood.main.
+Package {
+    name: "fondasi_cf"
+    version: "0.1.0"
+    entry: "fondasi_cf.main"
+    src: "src"
+    deps: [
+        Dep { name: "fondasi_blood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,5 @@
+namespace fondasi_cf
+
+pub fn main() -> u8 {
+    1u8
+}

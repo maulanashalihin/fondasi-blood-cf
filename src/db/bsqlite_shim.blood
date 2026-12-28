@@ -158,7 +158,7 @@ fn fill_user(mut out: [i64], vals: [bsqlite.OwnedVal], mut emailbuf: [u8], mut p
     out[7u64] = copy_cell(mut googlebuf, vals, 7u64).to_i64()
 }
 
-layer Shim.Bsql(image_mode: bool): Shim needs { std.sys.Fs } {
+pub layer Shim.Bsql(image_mode: bool): Shim needs { std.sys.Fs } {
     let cell: std.sync.Shared<std.sync.Mutex<DbSlot>> = slot_new(image_mode)
 
     fn ensure(path: [u8]) -> i32 {

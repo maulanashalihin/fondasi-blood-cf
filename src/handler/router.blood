@@ -346,11 +346,12 @@ layer FondasiWorker(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.WorkerHan
     }
 }
 
-/// Test-only App layer over the same dispatch logic (http.call drives
-/// App; writes go to the provided writer sink exactly as in production
+/// App layer over the same dispatch logic (http.call drives
+/// App; used by tests and by the Cloudflare entry in tools/fondasi-cf;
+/// writes go to the provided writer sink exactly as in production
 /// when the test forks `writer_actor`, or direct Shim writes when the
 /// test provides a sink whose writer it forks itself — see handler/*_tests.blood).
-layer FondasiAppTest(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.App needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
+pub layer FondasiAppTest(cfg: Config, wsink: std.sync.Sink<WriteJob>): http.App needs { Shim, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, http.Client } {
     let auth_window: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let auth_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 

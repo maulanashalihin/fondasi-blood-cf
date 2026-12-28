@@ -154,3 +154,12 @@ Status vs goal: (1) probe deployed and answering — done;
   at the directory path (SystemFs) — fails to open on any engine.
   Verified: blood check ok, blood test 74/74, release build ok
   (6.8MB binary), dev-bg smoke green (register/login/todos).
+- 2026-12-28 workspace: repo root is now a Blood workspace
+  (workspace.blood, members "." + tools/fondasi-cf; all grants
+  moved there). New member package `fondasi_cf` depends on
+  fondasi_blood by name (caps Clock/Fs/Net/Process/Random/
+  Scheduler/Stdio) so the CF wasm entry can live outside the
+  native package (its cf_* extern imports never enter the
+  native binary). FondasiAppTest and Shim.Bsql are now pub.
+  Verified: workspace `blood check` ok, dev.sh test 74/74,
+  dev.sh build (fondasi_blood.main) still ok.
