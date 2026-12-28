@@ -212,3 +212,9 @@ Status vs goal: (1) probe deployed and answering — done;
   text, writes commit per job (no group batching), whole DB
   image is copied in/out per request, one DO serializes all
   traffic, and SSE /events runs through the App lane (no hub).
+- 2026-12-28 repo split: this branch is seeded as the new
+  github.com/maulanashalihin/fondasi-blood-cf repo (branch pushed
+  as its `main`, history preserved for cherry-picking upstream
+  fondasi-blood changes). The fondasi-blood repo itself is
+  unchanged. Follow-up in the new repo: replace the inherited
+  README with CF deployment docs.
