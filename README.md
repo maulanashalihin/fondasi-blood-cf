@@ -41,8 +41,8 @@ The database is the Durable Object's own **SQLite storage**
 (`ctx.storage.sql`, synchronous per-query API). Application code
 never touches SQL directly: every query goes through the `Shim`
 service (`src/db/shim.blood`), implemented on Cloudflare by
-`DosqlShim` (`tools/fondasi-cf/src/dosql_shim.blood`,
-merged into the entry file) with one prepared statement per
+`DosqlShim` (in `tools/fondasi-cf/src/main.blood`) with one
+prepared statement per
 operation and owner-scoping (`AND user_id = ?`) in the SQL itself.
 (The Blood test suite uses the file-backed `Shim.Bsql`
 implementation in `src/db/bsqlite_shim.blood` instead.)
