@@ -162,8 +162,40 @@ or the write transport.
 
 ## Commands
 
+- **Native dev manager (`./scripts/dev.sh`)** — manage the
+  native server only through it; never run `.fondasi-blood/app`
+  by hand or signal the pidfile PID directly. State lives in
+  gitignored `.fondasi-blood/` (`app` binary, `dev.pid`,
+  `dev.log`); `.env` is parse-loaded (real environment wins) and
+  the URL is `http://127.0.0.1:${PORT:-8082}` (`dev.sh url`).
+  - `dev` — foreground: check + build + serve, watches `src/`,
+    `web/assets/input.css`, `public/favicon.svg`; rebuilds on
+    change (CSS/favicon regen when those inputs change),
+    restarts the server on success and keeps the old one on
+    build failure. Ctrl+C stops it.
+  - `dev-bg` — build and detach; writes `dev.pid`, waits for
+    `/health`. Fails if a managed server already runs (use
+    `restart`) or the port already serves HTTP.
+  - `status` / `logs [--follow]` / `url` — inspect pid, URL,
+    and health (plus last log lines: 3 for `status`, 50 or a
+    follow tail for `logs`; `status` cleans a stale pidfile).
+  - `restart` / `stop` — `stop` SIGTERMs the verified managed
+    pid, waits ~3s, then SIGKILLs and removes the pidfile;
+    `restart` is stop + `dev-bg`.
+  - `reset` — stop, delete the DB at `$DB_PATH` (default
+    `./data/app.db`, plus `-shm`/`-wal`; skipped for
+    `:memory:`), then `dev-bg` so migrations re-run.
+  - `guard` / `smoke` — agents run `guard` before starting
+    (fails if a managed server runs or the port serves foreign
+    HTTP: reuse it or stop it, never double-start); after
+    `dev-bg`, `smoke` exercises anon -> register -> signed-in
+    home -> login bounce -> todos against the running server.
+- This native lifecycle is separate from Cloudflare local dev:
+  CF uses `cf/build.sh` (the wasm must exist before
+  `wrangler dev`) + `wrangler dev`, with local state in
+  `cf/.wrangler/`.
 - Verify before finishing: `./scripts/dev.sh check` (workspace
-  `blood check`) and `./scripts/dev.sh test` green (74 tests).
+  `blood check`) and `./scripts/dev.sh test` green (75 tests).
   New features add tests: unit tests at the bottom of the module
   they exercise; e2e in `src/handler/<area>_tests.blood`
   (register → act → assert via `http.call` on `FondasiAppTest`).
