@@ -221,6 +221,9 @@ Status vs goal: (1) probe deployed and answering — done;
 - 2026-12-28 docs: README.md and AGENTS.md rewritten for this
   repo (dual-target architecture, CF deploy/runbook, entry rules
   incl. the no-fork trap, current limits); pushed to cf main.
+- 2026-12-28 prompts: added download-db.md (cf durable-objects
+  export to a local .sqlite backup, integrity/count checks,
+  secret-handling rules; download-only, restore stays separate).
 - 2026-12-28 closeout: demo DB wiped to empty (temp wipe route,
   deleteAll), fresh-register E2E re-verified on the empty DO SQL
   DB, wiped again, temp routes removed, final clean deploy
