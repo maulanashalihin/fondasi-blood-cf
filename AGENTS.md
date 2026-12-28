@@ -22,22 +22,15 @@ or the write transport.
   `tools/fondasi-cf/cf/src/index.js`) → one synchronous
   `fondasi_handle` wasm call per request. `/health` is answered by
   the JS host (`ok\n`); everything else goes through Blood.
-- **SQLite** via the shareable `Shim` service (`src/db/shim.blood`),
-  implemented by `Shim.Bsql` (`src/db/bsqlite_shim.blood`) over
-  bsqlite: one mutex-serialized connection; the linear Database
-  lives in a `std.hot` shared box inside the layer's Mutex slot.
-  Lifecycle per CF request: JS loads the image from DO storage →
-  `import_image` seeds the MemFs file `/cfdb.sqlite` →
-  `slot_take_db` opens it (WAL/NORMAL/busy_timeout/foreign_keys
-  pragmas) → `init_db` checks/applies migrations (runs every
-  request by design) → dispatch (reads direct; writes via
-  `WriteTransport.Direct`, one transaction per job) → close
-  (checkpoint) → `export_image` returns the whole file bytes →
-  JS `storage.put` before responding. The stored image is the
-  only database of record: a failed stage/trap must leave it
-  untouched, and there is no file-backup flow on CF. Tests provide
-  `Shim.Bsql(false)` (file mode: MemFs or real FS by path; `":memory:"`
-  opens an in-memory volume). No ORM, no codegen.
+- **SQLite** via the shareable `Shim` service (`src/db/shim.blood`).
+  On CF the implementation is `DosqlShim` (in the CF entry file):
+  every op is one `cf_do_sql` host call over `ctx.storage.sql`
+  (synchronous; tagged cells both ways — see the entry file
+  header). Tests use `Shim.Bsql(false)` from
+  `src/db/bsqlite_shim.blood` (file mode: MemFs or real FS by
+  path; `":memory:"` opens an in-memory volume; the linear
+  Database lives in a `std.hot` shared box in the Mutex slot).
+  No ORM, no codegen.
 - **Writes** go through `WriteTransport` (`src/db/writer.blood`):
   `Direct(path)` = synchronous per-job execution (CF entry);
   `Channel(sink)` = group-commit writer actor (tests). Helpers are
@@ -128,11 +121,15 @@ or the write transport.
   wasm export (all layers, `all{}`, JSPI — see `RESEARCH-CF.md`).
   CF writes stay on `WriteTransport.Direct`. If you think tasks
   are needed, reproduce the minimal probe first.
-- **Image protocol:** JS loads image from DO storage → passes it
-  in → Blood `import_image`, `init_db("/cfdb")`, dispatch,
-  `export_image` → JS stores the new image *before* responding.
-  Any stage failure (negative return, wasm trap) must leave the
-  stored image untouched. Never answer 200 before `storage.put`.
+- **DO SQL protocol:** Blood never references storage directly;
+  all SQL crosses `cf_do_sql` and the JS host must fully consume
+  each cursor synchronously (`.raw().toArray()`), take
+  `rowsWritten` for changes, and get last rowid via
+  `SELECT last_insert_rowid()` (the cursor has no such property).
+  `BEGIN` is rejected by DO SQL — never emit it; rely on per-exec
+  implicit transactions and single multi-statement execs (see
+  `init_db_do`). Shim `begin/commit/rollback` are no-ops on this
+  backend; `import_image`/`export_image` are retired no-ops.
 - **Bridges are the only wasm imports:** `env.cf_now_ns` (u64 ns)
   and `env.cf_random_fill(ptr,len)`. New host needs go through
   `CfHost` + JS implementations + `ffi.symbols` in

@@ -271,3 +271,12 @@ Status vs goal: (1) probe deployed and answering — done;
   Bun prepare() silently runs only the first statement of a
   multi-statement exec — local host falls back to db.exec for
   multi-statement SQL (CF exec handles it natively).
+
+- 2026-12-28 fase-2 migration (live): exported the current image
+  via a temporary host route, dumped with sqlite3 (stripping
+  BEGIN/COMMIT and sqlite_sequence, which DO SQL reserves),
+  deployed DosqlShim build, imported the dump in one
+  transactionSync (31 statements, users=3, todos=2), verified
+  login + todos on the new backend, removed temp routes.
+  Wasm shrinks 5.9MB -> 1.2MB raw (435KB gz). README/AGENTS
+  Database sections rewritten to DO SQL.

@@ -158,35 +158,6 @@ export class FondasiDb {
     if (url.pathname === "/health") {
       return new Response("ok\n");
     }
-    // TEMP-MIGRATE (fase 2): import a sqlite .dump into DO SQL
-    // inside one transactionSync. Remove after the one-time
-    // migration from the bsqlite image has been verified.
-    if (url.pathname === "/import-sql" && request.method === "POST") {
-      try {
-        const dump = await request.text();
-        const stmts = dump
-          .split(";\n")
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0)
-          .map((s) => s + ";");
-        this.ctx.storage.transactionSync(() => {
-          for (const stmt of stmts) this.ctx.storage.sql.exec(stmt);
-        });
-        const users = this.ctx.storage.sql.exec("SELECT COUNT(*) FROM users").raw().toArray();
-        const todos = this.ctx.storage.sql.exec("SELECT COUNT(*) FROM todos").raw().toArray();
-        return new Response(
-          JSON.stringify({
-            statements: stmts.length,
-            users: Number(users[0][0]),
-            todos: Number(todos[0][0]),
-            dbSize: this.ctx.storage.sql.databaseSize,
-          }) + "\n",
-          { headers: { "content-type": "application/json" } },
-        );
-      } catch (e) {
-        return new Response(`import failed: ${e}\n`, { status: 500 });
-      }
-    }
     const t0 = Date.now();
     try {
       const instance = await getInstance();
