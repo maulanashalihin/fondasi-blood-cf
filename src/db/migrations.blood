@@ -69,7 +69,7 @@ const MIGRATION_8: Migration = Migration {
     up: "ALTER TABLE users ADD COLUMN google_id TEXT NOT NULL DEFAULT ''; CREATE UNIQUE INDEX idx_users_google_id ON users(google_id) WHERE google_id <> '';",
 }
 
-/// Local migration shape (the FFI shim is the DB layer now; the old
+/// Local migration shape (the Shim service is the DB layer now; the old
 /// `sql.Migration` type from pkg/sql is no longer used).
 pub struct Migration {
     version: i64,

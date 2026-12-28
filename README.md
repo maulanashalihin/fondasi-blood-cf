@@ -157,8 +157,8 @@ cd fondasi-blood && cp .env.example .env && ./scripts/dev.sh dev
 - Clang 16+ (Linux) / Xcode Command Line Tools (macOS) — the SQLite
   amalgamation and Blood programs compile with Clang
 
-First `dev` compiles the http dependency plus the vendored SQLite
-amalgamation once (tens of seconds); after that it's a few seconds.
+First `dev` compiles the http and bsqlite dependencies once
+(tens of seconds); after that it's a few seconds.
 
 ## vibecoder guide (no coding needed)
 
@@ -324,7 +324,7 @@ Same fondasi DX and auth flows as fondasi-rust, rebuilt on Blood:
 | fondasi-rust | fondasi-blood |
 |---|---|
 | ntex 4 (tokio backend) | Blood `http.Exchange` + `WorkerLane` (reactor-inline static, worker pool for DB routes) |
-| rusqlite (bundled) + per-worker read connections + single-writer group commit | FFI shim over vendored SQLite 3.50.4 amalgamation: thread-local connections, cached prepared statements, single group-commit writer actor |
+| rusqlite (bundled) + per-worker read connections + single-writer group commit | bsqlite (pure Blood) behind the `Shim.Bsql` service: one mutex-serialized connection, prepared SQL per op, single group-commit writer actor |
 | askama (compiled, type-checked) | `html.Buffer` builders → `html.Html` (escaped by construction) |
 | argon2 (RustCrypto, same PHC `$argon2id$v=19$m=65536,t=3,p=1`) | Blood `std.crypto` argon2id, same PHC params (swap point — upstream crypto is unaudited) |
 | Double-Submit-Cookie middleware (on, except `APP_ENV=dev`) | Same double-submit semantics (`fondasi_csrf` cookie vs field) |
@@ -448,7 +448,8 @@ src/                all Blood sources, one namespace (fondasi_blood);
 │   ├── json.blood    JSON body parsing + response helpers
 │   └── *_tests.blood http.call e2e suites per area (auth/todos/api/device/router)
 ├── db/
-│   ├── ffi.blood         shareable Shim extern service (all SQLite C ops) + DbError
+│   ├── shim.blood        shareable Shim service (flat-buffer ops) + DbError
+│   ├── bsqlite_shim.blood Shim.Bsql layer: all ops over pkg/bsqlite
 │   ├── migrations.blood  MIGRATION_1..8 constants + all_migrations() + init_db() (checksum-tracked)
 │   ├── users.blood       users reads via Shim (find by email)
 │   ├── sessions.blood    session reads via Shim (resolve by token hash)
@@ -470,7 +471,6 @@ src/                all Blood sources, one namespace (fondasi_blood);
 │   ├── layout.blood      guest/auth/app shells + brand mark + icons
 │   └── pages/            one file per page (home, auth, todos, settings, device, error) + shared form helpers
 └── test_support.blood shared test helpers (unit tests colocate in module files)
-ffi/                  vendored SQLite 3.50.4 amalgamation (sqlite3.c/h) + shim.c — see ffi/README.md (top level, sibling of src/)
 public/               hand-placed files served at /public/<name> (1-day cache; version filenames to bust; favicon.svg also embeds as FAVICON_SVG + README logo)
 justfile            thin wrapper over scripts/dev.sh
 scripts/dev.sh      dev lifecycle (dev/dev-bg/status/logs/stop/reset/guard/smoke/check/test/coverage/build/css/favicon)
@@ -536,9 +536,9 @@ Same steps every time (example: posts):
 1. **DB**: add `MIGRATION_N` in `src/db/migrations.blood` + register
    it in `all_migrations()`. Never edit an applied migration.
 2. **Queries**: typed functions in the domain file under `src/db/`
-   (`src/db/todos.blood` style) over the `Shim` extern service —
-   prepared statements cached in `ffi/shim.c` (add one there when the
-   query shape is new), one function per query, owner-scoping in SQL.
+   (`src/db/todos.blood` style) over the `Shim` service —
+   add the op to `src/db/shim.blood` + `src/db/bsqlite_shim.blood` when
+   the query shape is new, one function per query, owner-scoping in SQL.
    List reads are paginated (`LIMIT/OFFSET` + a `COUNT` for totals);
    never fetch-all to render a page.
 3. **Page**: fragment/page functions in `src/templates/pages/<page>.blood`

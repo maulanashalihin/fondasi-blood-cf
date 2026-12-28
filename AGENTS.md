@@ -8,9 +8,8 @@ code structurally consistent.
 
 - **Blood v0.0.25+, one static binary.** Dep: `http` only (its
   `html` submodule provides `html.Buffer`/`html.Html`, which replaced
-  `http.HtmlBuf`/`http.SafeHtml` in 0.0.23), plus the
-  vendored SQLite C amalgamation (`ffi/sqlite3.c`, 3.50.4) behind a
-  thin C shim (`ffi/shim.c`) — see `ffi/README.md`. No `sql`/`bsqlite`.
+  `http.HtmlBuf`/`http.SafeHtml` in 0.0.23), plus `bsqlite`
+  (pkg/bsqlite, pure Blood) behind the `Shim.Bsql` layer.
 - **Server shape:** `http.Exchange` + `WorkerLane`. The static
   `/health` and static assets are answered inline by the reactor
   (`FondasiRoutes`); the DB-ping `/healthz` and every other DB route
@@ -18,10 +17,12 @@ code structurally consistent.
 - **Server-rendered HTML** via `html.Buffer` → `html.Html`.
   User data only through `b.text`/`b.attr` (auto-escaped); raw
   strings are for markup this package wrote itself.
-- **SQLite** through the shareable `Shim` extern service
-  (`src/db/ffi.blood`): thread-local connections + cached prepared
-  statements in C. Reads call the shim directly from workers; writes
-  go through the group-commit writer actor (`src/db/writer.blood`).
+- **SQLite** through the shareable `Shim` service
+  (`src/db/shim.blood`, implemented by `Shim.Bsql` in
+  `src/db/bsqlite_shim.blood` over pkg/bsqlite): one
+  mutex-serialized connection. Reads call the shim directly from
+  workers; writes go through the group-commit writer actor
+  (`src/db/writer.blood`).
   No ORM, no codegen.
 - **Brand parity with fondasi-rust, one deliberate difference:** the
   slab in the brand mark/favicon is Blood red `#FF0000` (Rust orange
@@ -47,19 +48,20 @@ code structurally consistent.
    `FondasiAppTest` (App, tests) all share `dispatch_worker`. Route
    ids are unique per path — an alias path needs its own id and
    dispatch arm (a duplicated id fails boot). New
-   domain = `src/db/<domain>.blood` (+ shim prepared statement in
-   `ffi/shim.c` when the query shape is new) +
+   domain = `src/db/<domain>.blood` (+ a Shim op in
+   `src/db/shim.blood`/`bsqlite_shim.blood` when the query shape is
+   new) +
    `src/handler/<domain>.blood` + page functions in
    `src/templates/pages/<page>.blood` + checks in `src/validate.blood` + one
    route id/arm in `src/handler/router.blood` (both registrations).
    Never register routes anywhere else.
 2. **All DB access lives in `src/db/`** as one typed function per query
    (see `src/db/todos.blood`). Reads are direct `Shim` calls with
-   prepared statements cached in C; writes are `WriteJob`s executed by
+   SQL prepared per op in `Shim.Bsql`; writes are `WriteJob`s executed by
    the group-commit writer (`src/db/writer.blood`, send helpers named
    `*_via`). Owner-scoping (`AND user_id = ?`) belongs in SQL, not in
    handler checks. Handlers never build SQL strings by hand; the only
-   SQL text outside `ffi/shim.c` is the migration consts and the
+   SQL text outside `Shim.Bsql` is the migration consts and the
    migration bookkeeping queries in `src/db/migrations.blood`.
    List reads are paginated (`LIMIT ? OFFSET ?` newest-first +
    a `COUNT` for totals — `PER_PAGE` lives in the handler); never

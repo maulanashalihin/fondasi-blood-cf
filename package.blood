@@ -1,6 +1,5 @@
-/// fondasi-blood manifest. Since the FFI rewrite the SQLite engine is the
-/// vendored C amalgamation (ffi/sqlite3.c, SQLite 3.50.4, public domain)
-/// driven by ffi/shim.c — see ffi/README.md. No sql/bsqlite dependency.
+/// fondasi-blood manifest. The SQLite engine is bsqlite (pkg/bsqlite,
+/// pure Blood) behind the `Shim.Bsql` layer in src/db/bsqlite_shim.blood.
 Package {
     name: "fondasi_blood"
     version: "0.1.0"
