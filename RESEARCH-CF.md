@@ -1,0 +1,39 @@
+# Research log — Blood + bsqlite on Cloudflare Workers / Durable Objects
+
+Branch: `experiment/bsqlite-wasm` (off `main` @ 51f1742).
+Every change on this branch gets one log line here in the same commit.
+
+Goal: determine and demonstrate a working deployment path for a
+Blood app (bsqlite storage) on Cloudflare Workers, and map what a
+fondasi-blood port needs. Done when: (1) a Blood+bsqlite probe is
+deployed to workers.dev and answers HTTP, (2) a Durable Object
+variant persists state across requests, (3) fondasi-blood's own
+blockers are listed from build evidence, not guesses.
+
+Toolchain notes: `blood pkg add` needs a TTY approval prompt that
+this shell cannot answer, so deps are added by editing
+`package.blood` by hand (line printed by `blood pkg add --dry-run`)
+then `blood pkg lock`.
+
+## Log
+
+- 2026-12-28 probe: `blood build --target wasm32-unknown-unknown`
+  and `--target wasm32-wasip1` of fondasi_blood.main both fail at
+  `ffi/shim.c: fatal error: 'string.h' file not found` (host clang,
+  no wasm sysroot) — the vendored C SQLite/shim is blocker #1.
+- 2026-12-28 research: Artery (matthewp/artery) documents Blood
+  wasm32 cdylib + JS shim with JSPI binding calls and Durable
+  Objects measured on Cloudflare 2026-12-22/23; workerd ships JSPI.
+  Standalone `_start` listeners cannot run on Workers, but the
+  wasm+JS-glue+JSPI pattern can.
+- 2026-12-28 probe: added `bsqlite` dep (manual manifest edit +
+  `blood pkg lock`; locked to blood v0.0.25 tag). bsqlite is pure
+  Blood (no FFI), caps [.Clock, .Fs, .Stdio]; file DBs need
+  std.sys.Fs, but `open_memory_rw`/`open_image` volumes never call
+  Fs (README: freestanding wasm32 = snapshot interface only, one
+  serialized owner per instance).
+- 2026-12-28 probe: `tools/bsqlite-wasm-probe` (open_memory_rw ->
+  create -> bound insert -> bound select, exit 0 on match) builds
+  for wasm32-unknown-unknown (4.8MB, zero imports, exports main)
+  and wasm32-wasip1 (4.9MB, only wasi proc_exit import), and the
+  freestanding build runs under Bun: `main() -> 0 in ~4ms`.

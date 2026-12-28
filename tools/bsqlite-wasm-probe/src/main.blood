@@ -1,0 +1,28 @@
+/// Probe: bsqlite in-memory volume (open_memory_rw) + bound insert/query.
+/// Exit 0 = round-trip matched, 1 = mismatch, 2 = bsqlite error.
+namespace bsqlite_probe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), std.sys.Clock.Live } {
+            try {
+                let db = bsqlite.Database.open_memory_rw()?
+                defer bsqlite.Database.close(move db)
+                db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")?
+                db.exec_params("INSERT INTO t(name) VALUES (?)", [bsqlite.OwnedVal.text("wasm")])?
+                let rows = db.query_params("SELECT name FROM t WHERE id = ?", [bsqlite.OwnedVal.Int(1)])?
+                let code: u8 = 1u8
+                if rows.rows.len() == 1u64 {
+                    if rows.rows[0].vals[0] is .Text(s) {
+                        if s.view_of().eq(b"wasm") {
+                            code = 0u8
+                        }
+                    }
+                }
+                code
+            } catch {
+                _ => 2u8,
+            }
+        }
+    }
+}

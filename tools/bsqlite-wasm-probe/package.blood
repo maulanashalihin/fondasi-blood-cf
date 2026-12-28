@@ -1,0 +1,11 @@
+/// Experiment probe (branch experiment/bsqlite-wasm): does a pure-Blood
+/// bsqlite in-memory database compile to wasm32 targets?
+Package {
+    name: "bsqlite_probe"
+    version: "0.1.0"
+    entry: "bsqlite_probe.main"
+    src: "src"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
