@@ -37,3 +37,14 @@ then `blood pkg lock`.
   for wasm32-unknown-unknown (4.8MB, zero imports, exports main)
   and wasm32-wasip1 (4.9MB, only wasi proc_exit import), and the
   freestanding build runs under Bun: `main() -> 0 in ~4ms`.
+- 2026-12-28 deploy: probe refactored to a shared `roundtrip()` +
+  `@export("bsqlite_probe_run")` (needs `ffi.symbols` in the probe
+  manifest; cdylib exports memory/__wasm_call_ctors/blood_alloc/
+  blood_free/bsqlite_probe_run, zero imports, gzip 1.86MB).
+  `cf/build.sh` rebuilds `cf/src/app.wasm` (gitignored artifact).
+  Deployed with wrangler 4.67 (cf CLI used for auth/docs):
+  account has two accounts, so the deploy passes
+  CLOUDFLARE_ACCOUNT_ID via env (id intentionally not committed).
+  Live at fondasi-bsqlite-probe.<account>.workers.dev:
+  GET / -> {"wasm":"bsqlite_probe","rc":0,"ok":true}; upload
+  4926 KiB / gzip 1816 KiB, version 48d1feda-6667-44fe-8040-d6e922c23260.

@@ -1,0 +1,4 @@
+name = "fondasi-bsqlite-probe"
+main = "src/index.js"
+compatibility_date = "2025-09-15"
+workers_dev = true
