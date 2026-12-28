@@ -226,3 +226,8 @@ Status vs goal: (1) probe deployed and answering — done;
   dev, deploy = wrangler). prompts/ systemd guides replaced by
   deploy-cloudflare.md + update-cloudflare.md (wrangler deploy,
   DO migration v1, live verification, wrangler rollback).
+
+- 2026-12-28 docs: dedicated Database section in README (bsqlite
+  image lifecycle, migrations per request, per-job transactions,
+  durability, whole-image cost, backup note) + matching lifecycle
+  note in AGENTS.md Stack.

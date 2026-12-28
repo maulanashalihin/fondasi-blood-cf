@@ -26,10 +26,18 @@ or the write transport.
   implemented by `Shim.Bsql` (`src/db/bsqlite_shim.blood`) over
   bsqlite: one mutex-serialized connection; the linear Database
   lives in a `std.hot` shared box inside the layer's Mutex slot.
-  The CF entry uses image mode (`Shim.Bsql(true)`): the DB image
-  is seeded into MemFs from DO storage and exported back on close.
-  Tests provide `Shim.Bsql(false)` (file mode: MemFs or real FS by
-  path). No ORM, no codegen.
+  Lifecycle per CF request: JS loads the image from DO storage →
+  `import_image` seeds the MemFs file `/cfdb.sqlite` →
+  `slot_take_db` opens it (WAL/NORMAL/busy_timeout/foreign_keys
+  pragmas) → `init_db` checks/applies migrations (runs every
+  request by design) → dispatch (reads direct; writes via
+  `WriteTransport.Direct`, one transaction per job) → close
+  (checkpoint) → `export_image` returns the whole file bytes →
+  JS `storage.put` before responding. The stored image is the
+  only database of record: a failed stage/trap must leave it
+  untouched, and there is no file-backup flow on CF. Tests provide
+  `Shim.Bsql(false)` (file mode: MemFs or real FS by path; `":memory:"`
+  opens an in-memory volume). No ORM, no codegen.
 - **Writes** go through `WriteTransport` (`src/db/writer.blood`):
   `Direct(path)` = synchronous per-job execution (CF entry);
   `Channel(sink)` = group-commit writer actor (tests). Helpers are

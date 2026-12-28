@@ -32,6 +32,53 @@ Browser
   `cf_now_ns` (clock) and `cf_random_fill` (entropy). No JSPI needed.
 - `/health` is answered by the JS host directly (`ok\n`, no DB work).
 
+## Database
+
+The database is a single SQLite file powered by **bsqlite**
+(pkg/bsqlite, a pure-Blood SQLite engine — no C dependencies,
+same on-disk format as SQLite). Application code never touches
+SQL directly: every query goes through the `Shim` service
+(`src/db/shim.blood`), implemented by `Shim.Bsql`
+(`src/db/bsqlite_shim.blood`) with one prepared statement per
+operation and owner-scoping (`AND user_id = ?`) in the SQL itself.
+
+On Cloudflare the file does not exist as a file — it travels as a
+byte **image** owned by the Durable Object:
+
+1. JS loads the image from DO storage (key `"img"`; empty on first run).
+2. Blood imports it into an in-memory filesystem and opens it with
+   bsqlite (`Shim.Bsql(true)` image mode, MemFs file `/cfdb.sqlite`).
+3. `init_db` runs: pending migrations are applied forward-only
+   (embedded consts in `src/db/migrations.blood`, checksum-tracked
+   in `schema_migrations`). This check runs per request — cheap,
+   and it is what makes a fresh image and a migrated image behave
+   identically.
+4. The request dispatches: reads run directly; writes execute via
+   `WriteTransport.Direct`, one transaction per job
+   (begin → job → commit), replying only after commit.
+5. Blood closes the DB (WAL checkpoint) and exports the whole
+   image back; JS stores it with `storage.put` **before**
+   responding. A failed stage or a wasm trap leaves the stored
+   image untouched — the next request retries from the last good one.
+
+Consequences, all deliberate at this scale:
+
+- **Durable**: data survives isolate eviction and redeploys
+  (verified live: login + todos intact after a second deploy).
+- **Consistent**: one DO serializes all requests, so there is
+  exactly one writer at a time — matching the single-writer design.
+- **Cost**: the whole image is copied in/out per request
+  (~90 KB for a fresh migrated DB), and buffers are capped in the
+  JS host (1 MB response, image + 4 MB). If data grows large, the
+  next step is a DO-SQL/D1-backed `Shim` instead of image copies.
+- **Backup**: DO storage *is* the database of record. There is no
+  file-backup flow in this repo (no `.backup` equivalent); snapshot
+  the DO storage externally if you need point-in-time copies.
+- **Local/tests**: the Bun harness (`cf/local-test.mjs`) simulates
+  restart persistence by feeding a fresh wasm instance the
+  exported image; the Blood test suite uses file mode
+  (`Shim.Bsql(false)`) against MemFs/real temp files.
+
 ## Features
 
 - Auth: register / login / logout, argon2id passwords, remember-me
