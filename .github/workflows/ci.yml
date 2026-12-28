@@ -1,17 +1,21 @@
 name: CI
 
-# fondasi-blood CI — Linux only, on purpose.
+# fondasi-blood-cf CI — Linux only, on purpose.
 #
-# Deploys are Linux (systemd unit + Cloudflare Origin Rule straight to
-# this binary's port), so CI gates exactly that target. Local macOS dev
+# The deploy target is the Cloudflare wasm entry, so CI gates the
+# native suite plus the CF build/harness lane. Local macOS dev
 # runs the same commands through scripts/dev.sh. Each step has one job:
 #
 #   1. CSS drift   — the committed generated stylesheet must match a
 #                    fresh compile of input.css + templates (bun).
-#   2. Typecheck   — `blood check`: checker + ownership errors fail.
+#   2. Typecheck   — `blood check`: checker + ownership errors fail
+#                    (workspace root, so both members incl. the CF entry).
 #   3. Tests       — `blood test`: real handlers over temp-file SQLite
-#                    via http.call (64 blocks, incl. Linux-only regressions).
-#   4. Coverage    — Blood 0.0.25 has no coverage instrumentation, so
+#                    via http.call, incl. Linux-only regressions.
+#   4. CF build + harness — `cf/build.sh` must link the wasm32 entry
+#                    (needs clang + wasm-ld) and `local-test.mjs`
+#                    must print LOCALTEST PASS over bun:sqlite.
+#   5. Coverage    — Blood 0.0.25 has no coverage instrumentation, so
 #                    scripts/coverage_lcov.py emits a reachability-coverage
 #                    lcov (see its docstring for the exact metric) and we
 #                    upload it to Codecov, mirroring fondasi-rust's
@@ -28,15 +32,24 @@ on:
 
 jobs:
   check-test:
-    name: linux (check + test + coverage)
+    name: linux (check + test + cf build/harness + coverage)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write # Codecov OIDC upload (no stored token required)
     steps:
       - uses: actions/checkout@v7
-      - name: Install Clang (Blood native test/build lane)
-        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install Clang + lld (Blood native lane + wasm link)
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          # Blood's wasm link invokes unversioned `wasm-ld`; Ubuntu's
+          # lld ships it versioned/under-llvm-dir only, so link it.
+          if ! command -v wasm-ld >/dev/null; then
+            for p in /usr/lib/llvm-*/bin/wasm-ld /usr/bin/wasm-ld-*; do
+              if [ -e "$p" ]; then sudo ln -sf "$p" /usr/local/bin/wasm-ld; break; fi
+            done
+          fi
+          command -v wasm-ld
       - name: Install Blood 0.0.25 (pinned — package.lock refs tags/v0.0.25)
         run: |
           curl -fsSL --retry 5 --retry-delay 3 -o install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -55,6 +68,10 @@ jobs:
         run: blood check
       - name: Tests (blood test)
         run: blood test
+      - name: Build Cloudflare wasm entry
+        run: ./tools/fondasi-cf/cf/build.sh
+      - name: Cloudflare local harness (must print LOCALTEST PASS)
+        run: bun tools/fondasi-cf/cf/local-test.mjs
       - name: "Coverage gate (reachability: new untested functions fail CI)"
         run: python3 scripts/coverage_lcov.py lcov.info
       - name: Upload coverage to Codecov
